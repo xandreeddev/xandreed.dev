@@ -1,10 +1,12 @@
 ---
 title: 'Nobody clicked allow'
 description: 'What an approval gate does at 3 a.m.: wave through the ordinary, deny-and-record the rest, and verdict the deliverable — so an unattended run never reads as approved, and never as silence.'
-pubDate: 2026-10-02
+pubDate: 2027-01-15
 tags: [agents, effect]
 draft: true
 ---
+
+<!-- previous-line chronicle: this documents the pre-DROP architecture (deleted 2026-07-07 in THE DROP). Parked from the publish queue 2026-07-11; kept as raw material for new-line posts and the pivot story. -->
 
 The approval gate I wrote about in [an earlier post](/posts/bash-approval-rules/) is a ladder of four tiers — project rules, session rules, a fast LLM judge, a modal — and every tier quietly leans on the same assumption: **someone is there.** The rules were written by a human's keystroke. The judge's worst case is showing a dialog to a human. The modal *is* a human. Even that post's headless section kept the assumption in disguise: `--allow-bash` works as a standing decision because a human typed the flag minutes before the run, with the prompt in front of them.
 

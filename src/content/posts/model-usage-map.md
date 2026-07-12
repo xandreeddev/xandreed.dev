@@ -1,13 +1,12 @@
 ---
 title: 'Your app calls a model in more places than you think'
 description: 'Every LLM call site in a real agent, enumerated: which tier serves it, how it fails, and where its tokens land.'
-pubDate: 2026-07-10
+pubDate: 2027-01-05
 tags: [ai, agents, effect]
-series:
-  name: 'Building a coding agent'
-  order: 2
 draft: true
 ---
+
+<!-- previous-line chronicle: this documents the pre-DROP architecture (deleted 2026-07-07 in THE DROP). Parked from the publish queue 2026-07-11; kept as raw material for new-line posts and the pivot story. -->
 
 Here's a question to ask about any LLM application that's been alive for more than a quarter: **how many places in the codebase can turn into a model request at runtime?**
 

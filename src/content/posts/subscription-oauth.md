@@ -1,7 +1,7 @@
 ---
 title: 'Subscription OAuth is the hard half of multi-provider auth'
 description: 'API keys are the easy case. Subscription OAuth — PKCE, refresh races, header shaping — behind the same port.'
-pubDate: 2026-07-24
+pubDate: 2026-08-18
 tags: [effect, agents, typescript]
 series:
   name: 'Building a coding agent'

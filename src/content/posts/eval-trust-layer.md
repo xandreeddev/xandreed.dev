@@ -1,10 +1,12 @@
 ---
 title: 'An eval suite is an instrument, and instruments need calibration'
 description: 'Pinned sampling, pass^k, an independent judge scored against human labels, hidden tests, and bootstrap confidence intervals — the layer that decides whether an eval number means anything.'
-pubDate: 2026-09-18
+pubDate: 2027-01-13
 tags: [evals, agents]
 draft: true
 ---
+
+<!-- previous-line chronicle: this documents the pre-DROP architecture (deleted 2026-07-07 in THE DROP). Parked from the publish queue 2026-07-11; kept as raw material for new-line posts and the pivot story. -->
 
 In late June I picked a code model for [efferent](https://github.com/xandreeddev/efferent) by running four candidates through its eval suite. The most useful line in the report was the one that refused to pick: every quality delta between the four came back `~ noise` — the confidence interval included zero — and the only real separation was cost, where one candidate spent ~40% more tokens for no measurable quality gain. A few weeks earlier the same experiment would have printed four means, I'd have ranked them, and I'd have been ranking sampling error.
 

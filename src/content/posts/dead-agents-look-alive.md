@@ -1,13 +1,12 @@
 ---
 title: 'Dead agents look alive by default'
 description: 'Run forensics on a fleet: 25 budget-stops recorded as success, killed agents rendering as running, a watchdog shooting healthy parents — and the two-part fix: one unavoidable terminal path, and liveness as data instead of a clock.'
-pubDate: 2026-09-22
+pubDate: 2027-01-12
 tags: [agents, effect]
 draft: true
-series:
-  name: 'Building a coding agent'
-  order: 13
 ---
+
+<!-- previous-line chronicle: this documents the pre-DROP architecture (deleted 2026-07-07 in THE DROP). Parked from the publish queue 2026-07-11; kept as raw material for new-line posts and the pivot story. -->
 
 Three findings from a forensic pass over every run [efferent](https://github.com/xandreeddev/efferent), the coding agent I'm building on Effect, had ever recorded — in ascending order of embarrassment:
 

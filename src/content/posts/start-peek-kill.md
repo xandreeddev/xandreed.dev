@@ -1,10 +1,12 @@
 ---
 title: 'A dev server is not a slow command'
 description: 'Long-running work is a lifecycle problem, not a timeout problem — background processes and tmux sessions as start/peek/kill moves, on a foundation that kills the whole process group.'
-pubDate: 2026-09-29
+pubDate: 2027-01-14
 tags: [agents, effect]
 draft: true
 ---
+
+<!-- previous-line chronicle: this documents the pre-DROP architecture (deleted 2026-07-07 in THE DROP). Parked from the publish queue 2026-07-11; kept as raw material for new-line posts and the pivot story. -->
 
 There's a turn in one of [efferent](https://github.com/xandreeddev/efferent)'s research transcripts that ran for forty-one minutes. The agent wanted to observe a TUI live — fair, that was the task — and the only shell it had was one-shot: run a command, block, collect the pipes, return. So it improvised. It wrapped the TUI in `script -q -c '…'` to fake a terminal, inside a blocking call. The timeout fired and killed the direct child; the turn hung anyway, because `script`'s reparented grandchild still held the output pipe, and the runtime was blocked reading a pipe that would never close. Forty-one minutes of a model doing the only thing its toolkit allowed, which was the wrong thing, done badly.
 

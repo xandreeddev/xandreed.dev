@@ -1,7 +1,7 @@
 ---
 title: 'Pay for the index, not the book: extending an agent with markdown on disk'
 description: 'Skills and instruction files make the filesystem a plugin system: cheap always-on index, bodies loaded on demand.'
-pubDate: 2026-07-31
+pubDate: 2026-08-14
 tags: [agents, ai, effect]
 draft: true
 ---

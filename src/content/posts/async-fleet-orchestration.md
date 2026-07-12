@@ -1,13 +1,12 @@
 ---
 title: 'A blocking spawn is a missed parallelism'
 description: 'Sub-agents that return a handle instead of a result: non-blocking spawn, an in-memory bus, and the one discipline that keeps a lockless fleet from corrupting itself.'
-pubDate: 2026-09-11
+pubDate: 2027-01-10
 tags: [agents, effect, ai]
-series:
-  name: 'Building a coding agent'
-  order: 11
 draft: true
 ---
+
+<!-- previous-line chronicle: this documents the pre-DROP architecture (deleted 2026-07-07 in THE DROP). Parked from the publish queue 2026-07-11; kept as raw material for new-line posts and the pivot story. -->
 
 Here is the line nearly every agent framework writes for delegation:
 

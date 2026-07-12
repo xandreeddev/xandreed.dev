@@ -1,13 +1,12 @@
 ---
 title: 'Self-improvement is mostly distrust'
 description: "efferent's learning loop in three jobs: a cheap model mines every run for lessons, an independent Opus referee refutes them in a clean-room sandbox, and deterministic code — never an LLM — writes the survivors."
-pubDate: 2026-09-15
+pubDate: 2027-01-11
 tags: [agents, effect, ai]
 draft: true
-series:
-  name: 'Building a coding agent'
-  order: 12
 ---
+
+<!-- previous-line chronicle: this documents the pre-DROP architecture (deleted 2026-07-07 in THE DROP). Parked from the publish queue 2026-07-11; kept as raw material for new-line posts and the pivot story. -->
 
 Here is a line from `.efferent/CONSTRAINTS.md` that no human wrote:
 

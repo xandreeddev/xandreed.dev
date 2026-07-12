@@ -1,7 +1,7 @@
 ---
 title: 'Retry is not a policy'
 description: 'Five classes of provider failure — transient, quota, config, auth, model — and a failover that only ever lands on a model the human configured.'
-pubDate: 2026-09-25
+pubDate: 2026-08-28
 tags: [agents, effect, ai]
 draft: true
 series:

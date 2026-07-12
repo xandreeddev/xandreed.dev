@@ -1,7 +1,7 @@
 ---
 title: 'An agent loop is a while loop with good manners'
 description: 'One agent turn, dissected: a plain while loop whose exits, hooks, and recovery paths are the actual engineering.'
-pubDate: 2026-07-03
+pubDate: 2026-07-17
 tags: [agents, effect, ai]
 series:
   name: 'Building a coding agent'

@@ -1,7 +1,7 @@
 ---
 title: "The model role, not the model id — and why 'code' earns its own tier"
 description: 'Agents should declare a job, not a model. Three roles — general, code, fast — resolved once per run, and why coding got pulled onto its own tier.'
-pubDate: 2026-09-08
+pubDate: 2026-08-25
 tags: [ai, agents, effect]
 series:
   name: 'Building a coding agent'

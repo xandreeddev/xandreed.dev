@@ -1,7 +1,7 @@
 ---
 title: 'Zero-config storage: Postgres is an option, not a prerequisite'
 description: 'A local tool should remember on first run — SQLite by default, migrations in the bundle, Postgres one env var away.'
-pubDate: 2026-08-18
+pubDate: 2026-08-21
 tags: [effect, agents, ux]
 series:
   name: 'How an agent remembers'

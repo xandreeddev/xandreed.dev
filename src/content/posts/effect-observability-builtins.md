@@ -1,7 +1,7 @@
 ---
 title: 'Observability is built in; where it goes is a layer'
 description: 'Spans, metrics, and logs are Effect built-ins, not a vendor SDK you thread through your code — and one layer at the edge decides the backend, so telemetry-off costs nothing.'
-pubDate: 2026-08-28
+pubDate: 2026-09-08
 tags: [effect, typescript, observability]
 series:
   name: 'Observing an agent'

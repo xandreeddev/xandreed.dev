@@ -1,10 +1,12 @@
 ---
 title: 'The only safe moment to compress a tool output is before it becomes history'
 description: 'Cache-safe tool-output compression for agents: clip once at append time, behind a marker the model can reverse.'
-pubDate: 2026-07-17
+pubDate: 2027-01-06
 tags: [agents, effect, ai]
 draft: true
 ---
+
+<!-- previous-line chronicle: this documents the pre-DROP architecture (deleted 2026-07-07 in THE DROP). Parked from the publish queue 2026-07-11; kept as raw material for new-line posts and the pivot story. -->
 
 Ask a coding agent to find every caller of a function in a monorepo and it does the obvious thing: it runs grep. The grep returns 80,000 characters. A build log is worse — a failing CI run can dump hundreds of thousands. None of that is pathological; it's Tuesday.
 

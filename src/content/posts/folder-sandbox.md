@@ -1,7 +1,7 @@
 ---
 title: 'The whole permission model is one folder'
 description: 'A coding-agent sandbox with one primitive: read anywhere, write inside the folder — enforced in code, not in the prompt.'
-pubDate: 2026-08-04
+pubDate: 2026-08-11
 tags: [agents, effect, ux]
 series:
   name: 'Building a coding agent'

@@ -1,7 +1,7 @@
 ---
 title: 'Your eval has no database; the trace is the dataset'
 description: "Once the agent loop is fully traced, the eval runner needs no store of its own — it discards its return value and rebuilds the scorecard from the same span tree the dashboards read."
-pubDate: 2026-09-04
+pubDate: 2026-09-15
 tags: [evals, effect, observability]
 series:
   name: 'Observing an agent'

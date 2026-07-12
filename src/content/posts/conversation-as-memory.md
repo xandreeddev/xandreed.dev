@@ -1,7 +1,7 @@
 ---
 title: 'The transcript is the memory'
 description: 'The model remembers nothing between calls, so the transcript is the agent''s entire memory — an append-only log whose one invariant makes caching, compression, and resume all work.'
-pubDate: 2026-07-07
+pubDate: 2026-07-24
 tags: [agents, ai, effect]
 series:
   name: 'How an agent remembers'

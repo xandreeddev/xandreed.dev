@@ -1,7 +1,7 @@
 ---
 title: 'The context window is a resource you engineer, not a buffer you fill'
 description: 'What lives in an agent context window, and the lifecycle — admit, clip, fold, curate — that keeps it working.'
-pubDate: 2026-07-14
+pubDate: 2026-08-04
 tags: [agents, ai, effect]
 series:
   name: 'How an agent remembers'

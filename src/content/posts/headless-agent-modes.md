@@ -1,13 +1,12 @@
 ---
 title: 'Your agent is a protocol, not an app'
 description: 'One loop, one typed event stream, five renderers — why headless modes fall out of the architecture for free.'
-pubDate: 2026-08-25
+pubDate: 2027-01-09
 tags: [agents, effect, typescript]
-series:
-  name: 'Building a coding agent'
-  order: 9
 draft: true
 ---
+
+<!-- previous-line chronicle: this documents the pre-DROP architecture (deleted 2026-07-07 in THE DROP). Parked from the publish queue 2026-07-11; kept as raw material for new-line posts and the pivot story. -->
 
 There's a one-question architecture review for any coding agent, and you don't need to read its source to run it: **can a program use this thing, or only a person?**
 

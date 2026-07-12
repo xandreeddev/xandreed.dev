@@ -1,10 +1,12 @@
 ---
 title: 'Your model provider is already a search engine'
 description: 'Agent web access with no extra key: server-side grounding for discovery, plain HTTP for reading.'
-pubDate: 2026-08-11
+pubDate: 2027-01-07
 tags: [ai, agents]
 draft: true
 ---
+
+<!-- previous-line chronicle: this documents the pre-DROP architecture (deleted 2026-07-07 in THE DROP). Parked from the publish queue 2026-07-11; kept as raw material for new-line posts and the pivot story. -->
 
 Every agent tutorial reaches the same chapter: giving the model the web. And the recipe is weirdly uniform — sign up for a search API (Brave, SerpAPI, Tavily; Bing, until Microsoft retired its search API out from under everyone in 2025), wire the key into yet another env var, then bolt on a headless browser to scrape the result pages, because ten blue links are useless without their contents. Two new vendors, a Chromium fleet, and a scraping stack to maintain — for an agent that mostly wants to check what version of a library exists and then read one docs page.
 

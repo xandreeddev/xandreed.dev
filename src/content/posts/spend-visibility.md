@@ -1,10 +1,12 @@
 ---
 title: 'Make the meter visible: token spend is a UI concern'
 description: 'Token spend measured per call, attributed per role and agent, persisted with the work, shown where decisions happen.'
-pubDate: 2026-08-14
+pubDate: 2027-01-08
 tags: [agents, ux, ai]
 draft: true
 ---
+
+<!-- previous-line chronicle: this documents the pre-DROP architecture (deleted 2026-07-07 in THE DROP). Parked from the publish queue 2026-07-11; kept as raw material for new-line posts and the pivot story. -->
 
 There's a reason the taxi meter faces the passenger. Not because riders can do much about the fare mid-ride — they mostly can't — but because a visible meter changes the relationship. You learn what a crosstown trip costs. You stop suspecting the driver. Over time you make better calls about when to take a cab at all. A meter you can't see produces exactly two passenger states: anxiety or denial.
 
