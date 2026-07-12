@@ -1,11 +1,11 @@
 ---
 title: 'AI applications are Effect-shaped'
 description: 'Flaky IO, string boundaries, provider churn, fan-out, cancellation that stops billing — the defining problems of LLM apps are the ones effect systems were built for.'
-pubDate: 2026-06-02
+pubDate: 2026-05-22
 tags: [effect, ai]
 series:
   name: 'Effect, from zero'
-  order: 3
+  order: 2
 ---
 
 Strip any LLM application to its load-bearing properties and you get a list: every important call is slow, expensive, rate-limited, and nondeterministic. Every output is a string that must become structure. The vendor you build on today will be the fallback you route around next quarter. Parallelism is the difference between a usable product and a demo, and *cancelling* work isn't hygiene — it's money.
@@ -72,7 +72,7 @@ class LanguageModel extends Context.Tag('LanguageModel')<LanguageModel, {
 }>() {}
 ```
 
-Everything interesting follows from the tag. Implementations are layers, so provider choice is wiring, not plumbing through forty call sites. Tests provide a scripted model and run the *real* application logic against canned replies — no mocking framework, no HTTP interception. Evals provide the live model and swap the side-effecting services instead. And because `@effect/ai` ships this tag as a shared vocabulary, the ecosystem's adapters all speak it — in [efferent](https://github.com/xandreeddev/efferent) the live layer is [a router that re-resolves the provider on every call](/posts/llm-provider-runtime-selection/), which is how a `:model` switch mid-session applies to the very next message. The modularity isn't an architecture you maintain; it's what services-as-values *do*.
+Everything interesting follows from the tag. Implementations are layers, so provider choice is wiring, not plumbing through forty call sites. Tests provide a scripted model and run the *real* application logic against canned replies — no mocking framework, no HTTP interception. And because `@effect/ai` ships this tag as a shared vocabulary, the ecosystem's adapters all speak it. In [efferent](https://github.com/xandreeddev/efferent), the live router reloads the selected provider and credentials on every call, so a `:model` switch applies to the next message. The modularity isn't an architecture you maintain; it's what services-as-values *do*.
 
 ## Concurrency you can put a number on
 

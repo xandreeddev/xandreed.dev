@@ -1,7 +1,7 @@
 ---
 title: 'Effect from zero: the beginner''s guide I wanted'
 description: 'Programs as values, errors you can see, and batteries included — Effect.ts from nothing, with standalone examples and a map of what to ignore at first.'
-pubDate: 2026-05-29
+pubDate: 2026-05-19
 tags: [effect, typescript]
 series:
   name: 'Effect, from zero'
@@ -200,7 +200,7 @@ await Effect.runPromise(greeting(1).pipe(Effect.provide(UsersApiLive))) // prod
 await Effect.runPromise(greeting(1).pipe(Effect.provide(UsersApiTest))) // tests — no mocking library
 ```
 
-Providing *subtracts* from `R`; a fully provided program has `R = never` and is the only thing a runtime will accept. Forget a dependency and it's a compile error at the one line where wiring happens. This scales further than it looks — whole applications are wired as a single layer expression — but that story has [a post of its own](/posts/effect-semantics-layers-concurrency/).
+Providing *subtracts* from `R`; a fully provided program has `R = never` and is the only thing a runtime will accept. Forget a dependency and it's a compile error at the one line where wiring happens. This scales further than it looks: whole applications are wired as one layer expression at the composition root.
 
 ## What to ignore at first
 

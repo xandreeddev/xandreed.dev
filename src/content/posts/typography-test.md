@@ -24,9 +24,9 @@ That's as deep as the scale goes; if a post needs h5, the post is wrong.
 
 Unordered, with nesting:
 
-- Ports stay in `sdk-core`, adapters wrap one SDK each
+- Ports stay in `engine`; adapters live in `providers`
 - Layers compose at the edge
-  - `cli` → `sdk-adapters` → `sdk-core`, strictly inward
+  - `smith` → `providers` → `engine`, strictly inward
   - nothing imports back out
 - Every error is tagged
 
@@ -44,7 +44,7 @@ Ordered:
 
 A TypeScript block with a title, a highlighted line, and a long line to force horizontal scroll:
 
-```ts title="packages/sdk-core/src/usecases/agentLoop.ts"
+```ts title="packages/engine/src/loop/loop.ts"
 export const agentLoop = Effect.gen(function* () {
   const model = yield* LanguageModelPort
   const store = yield* ConversationStore
@@ -68,21 +68,21 @@ And a plain shell block:
 
 ```bash
 bun run typecheck && bun test
-bun run eval tool-selection
+bun run scenarios
 ```
 
 ## Table
 
-| Mode      | Flag           | Renderer            |
-| --------- | -------------- | ------------------- |
-| TUI       | *(default)*    | OpenTUI + Solid     |
-| One-shot  | `--print`      | plain text          |
-| JSONL     | `--mode json`  | event stream        |
-| RPC       | `--mode rpc`   | JSON-RPC over stdio |
+| Mode     | Flag        | Surface          |
+| -------- | ----------- | ---------------- |
+| Smith    | *(default)* | OpenTUI + Solid  |
+| Headless | `-p`        | plain text       |
+| Profile  | `profile`   | quality setup    |
+| Ship     | `:ship`     | commit + push PR |
 
 ## Image
 
-![A branching context tree: a root conversation node with two sub-agent children, one marked stale, one branched fork](/images/context-tree.svg)
+![The xandreed.dev article preview card](/og-default.png)
 
 ## Horizontal rule
 

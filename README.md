@@ -1,8 +1,9 @@
 # xandreed.dev
 
-Source for [xandreed.dev](https://xandreed.dev) — writing on Effect, agents, and
-evals. Built alongside [efferent](https://github.com/xandreeddev/efferent), an
-open-source coding agent on Effect.ts, which the posts draw their examples from.
+Source for [xandreed.dev](https://xandreed.dev) — writing on Effect, agent
+internals, and software factories. Built alongside
+[efferent](https://github.com/xandreeddev/efferent), a family of purpose-built
+agents on Effect.ts, which the posts draw their examples from.
 
 **No React. No framework JavaScript.** Hand-written CSS, two small inline scripts
 (style switcher, code-copy buttons), and one opt-in exception: the `vector`,

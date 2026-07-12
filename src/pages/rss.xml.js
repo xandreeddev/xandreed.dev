@@ -8,7 +8,7 @@ export async function GET(context) {
   return rss({
     title: 'xandreed',
     description:
-      'Notes on Effect, AI engineering, agents, and evals — building an open-source coding agent in public.',
+      'Notes on Effect, agent internals, and software factories — building purpose-built agents in public.',
     site: context.site,
     xmlns: { atom: 'http://www.w3.org/2005/Atom' },
     customData: [
