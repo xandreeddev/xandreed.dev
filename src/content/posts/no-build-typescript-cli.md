@@ -7,7 +7,7 @@ tags: [typescript, agents]
 
 Efferent's current line has no `build` script.
 
-That is not a flex about startup speed and not shorthand for “the runtime ignores types.” Bun runs the `.ts` files directly, while the verification path is stricter than a normal TypeScript build: `tsc --noEmit`, Foundry's self-check, and the repo's zero-baseline rule suite all have to pass.
+That is not a flex about startup speed and not shorthand for “the runtime ignores types.” Bun runs the `.ts` files directly, while the verification path is stricter than a normal TypeScript build: the full `tsc --noEmit` diagnostics and the repo's zero-baseline rule suite both have to pass, in one gate command.
 
 The useful separation is **execute the source; verify the source; produce nothing.** Once those are independent, a stale `dist/` cannot sit between an edit and the behavior the agent observes.
 
@@ -71,15 +71,15 @@ That means the verification command must be a real gate, not a convention in a R
 
 ```json title="package.json"
 {
-  "typecheck": "tsc -p tsconfig.json --noEmit && bun packages/foundry/src/main.ts check && bun packages/foundry/src/main.ts check --config foundry.repo.config.ts --baseline packages/foundry/baselines/repo.json"
+  "typecheck": "bun packages/foundry/src/main.ts check --config foundry.config.ts --baseline .foundry/baseline.json"
 }
 ```
 
-The name undersells it. This one command checks three layers:
+The name undersells it. There is no separate `tsc` process: Foundry loads the root `tsconfig.json`, runs the full compiler diagnostics on one shared program — semantically `tsc --noEmit`, through the compiler API — and folds them into the same verdict as its own gates. The one command checks three layers:
 
 1. TypeScript coherence;
-2. Foundry's own source with its local gate config;
-3. the whole repo against a ratcheted quality profile.
+2. the idiom and architecture rules;
+3. package boundaries — all ratcheted against a committed baseline that holds zero entries, so any new finding anywhere fails outright.
 
 One newly introduced `let`, loop statement, `try/catch`, nullable-return pattern, or forbidden dependency can fail the same command even when `tsc` is happy. The absence of a production build did not weaken the verdict; it made room to state what “valid source” actually means.
 
@@ -99,7 +99,7 @@ This is a cleaner division of labor. Bun owns execution. `tsc` owns type validit
 
 ## Dependency direction needs a gate
 
-Without per-package builds, there is no build graph to incidentally constrain imports. Efferent therefore checks dependency direction explicitly: `engine`, `surface`, and `foundry` import nothing internal; `providers` may depend on `engine`; each product depends only on its substrate; `scenarios` sits outside the product graph.
+Without per-package builds, there is no build graph to incidentally constrain imports. Efferent therefore checks dependency direction explicitly: `engine` and `foundry` import nothing internal; `providers` may depend on `engine`; the trusted `surface` compiler sees only the UI agent's data contracts; each product depends only on its substrate; `scenarios` sits at the top — it may import the agents, and nothing imports it back.
 
 That is stronger than relying on package references. Build references answer “what must compile first?” An architecture gate answers “what is allowed to know what?” Removing the first question does not remove the second.
 

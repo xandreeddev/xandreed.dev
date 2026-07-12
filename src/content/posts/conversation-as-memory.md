@@ -40,7 +40,7 @@ CREATE TABLE messages (
 )
 ```
 
-The two load-bearing details are `position` and that `UNIQUE` constraint. The store computes the next position itself, atomically, at the moment of insert — the caller never passes one:
+The two load-bearing details are `position` and that composite primary key. The store computes the next position itself, atomically, at the moment of insert — the caller never passes one:
 
 ```ts title="packages/providers/src/store/sqliteStore.ts"
 INSERT INTO messages (conversation_id, position, content, created_at)

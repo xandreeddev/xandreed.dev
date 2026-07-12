@@ -122,7 +122,7 @@ export const FileLoggerLive = (path: string): Layer.Layer<never> =>
   )
 ```
 
-The TUI now routes the *default logger* to an append-only logfmt file; the headless mode routes it to stderr (stdout is the event stream, and polluting it corrupts the protocol); tests keep the default. Same log statements everywhere — the destination is decided per app surface, at composition, by swapping one layer. And note the fallback: if the log file can't be opened, the logger degrades to silent rather than failing the boot. Observability code must never become the outage.
+The TUI now routes the *default logger* to an append-only logfmt file; the headless mode routes it to stderr (stdout is the event stream, and polluting it corrupts the protocol) and keeps the same file sink for crash forensics; tests keep the default. Same log statements everywhere — the destination is decided per app surface, at composition, by swapping one layer. And note the fallback: if the log file can't be opened, the logger degrades to silent rather than failing the boot. Observability code must never become the outage.
 
 ## The layer: composed once per app, and "off" is structural
 

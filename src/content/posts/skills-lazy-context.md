@@ -110,7 +110,7 @@ This also keeps authority legible. The skill tells the coder *how* the repositor
 
 The current Smith line also writes `learned-<topic>.md` skills from its workspace memory ledger. That sounds like self-modification until you look at the threshold.
 
-A finished forge run produces candidate memories: a local convention, a failed approach, a verification command. Later independent runs can corroborate, update, or invalidate them. Only records that cross the corroboration bar are projected into learned skill files. The generated file even says where it came from:
+A finished forge run produces candidate memories: a local convention, a build quirk, a dependency fact, a gotcha. Later independent runs can corroborate, update, or invalidate them. Only records that cross the corroboration bar are projected into learned skill files. The generated file even says where it came from:
 
 ```md
 <!-- AUTO-DISTILLED from .efferent/memory/ledger.jsonl —

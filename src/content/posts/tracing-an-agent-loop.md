@@ -28,7 +28,7 @@ agent.run
    └─ …
 ```
 
-There is no span for every helper function and currently no child span for every tool handler. The loop already emits structured tool events and counters; turning every `read_file` into a span would deepen the tree without answering a new operational question.
+There is no span for every helper function and currently no child span for every tool handler. The loop already emits structured tool events and counters; turning every `read_file` into a span would deepen the tree without answering a new operational question. The one other child is `engine.compact`, wrapped around within-run compaction on the turns where it fires.
 
 The names are short because the waterfall already supplies hierarchy. Dynamic facts belong in attributes, not in strings a query has to parse.
 

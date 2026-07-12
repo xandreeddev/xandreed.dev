@@ -61,7 +61,7 @@ One policy, two seams. The outer seam uses the workflow's chapter boundary; the 
 
 Tool transcripts are paired protocols. An assistant asks for tools; the following tool message answers those call ids. Cut between them and the next provider rejects the history before the model sees it.
 
-`safeKeepFrom` finds the oldest cut that preserves the configured number of recent assistant turns, and the loop validates the returned plan again:
+`safeKeepFrom` finds the largest cut that still keeps the configured number of recent assistant turns, and the loop validates the returned plan again:
 
 ```ts title="packages/engine/src/loop/loop.ts"
 const applied = Option.filter(

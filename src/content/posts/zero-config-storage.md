@@ -26,7 +26,7 @@ database.exec("PRAGMA busy_timeout = 5000;")
 migrate(database)
 ```
 
-The ordering of those four lines is not cosmetic.
+The ordering of those lines is not cosmetic.
 
 `chmod` happens **before** WAL mode creates `-wal` and `-shm` sidecars, so they inherit owner-only permissions. Conversation rows contain everything the model saw, including file contents and shell output. Treating the database as ordinary cache data would quietly widen access to secrets.
 
