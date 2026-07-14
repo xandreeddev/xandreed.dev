@@ -35,6 +35,7 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { createExpedition, hash01, hash32, mulberry, readWorldPosts } from './game-core.js';
 
 const GREEN = 0x46ffa0;
 const GREEN_DIM = 0x1d7a4c;
@@ -191,25 +192,6 @@ const store = {
   },
 };
 
-const slugOf = (href) => href?.match(/\/posts\/([^/]+)\/?/)?.[1] ?? null;
-
-/* deterministic helpers: orbit layout and transit tunnels must look the
-   same on every visit, so everything seeds from strings, not Math.random */
-const hash32 = (s) => {
-  let h = 2166136261;
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return h >>> 0;
-};
-const hash01 = (s) => hash32(s) / 4294967296;
-const mulberry = (seed) => () => {
-  seed = (seed + 0x6d2b79f5) | 0;
-  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
-  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-};
 const UP = new THREE.Vector3(0, 1, 0);
 
 /* ----- synth SFX: tiny WebAudio instruments, no assets ----- */
@@ -223,7 +205,7 @@ function makeAudio() {
 
   const ensure = () => {
     if (!ctx) {
-      const AC = window.AudioContext ?? window.webkitAudioContext;
+      const AC = window.AudioContext ?? Reflect.get(window, 'webkitAudioContext');
       if (!AC) return;
       ctx = new AC();
       master = ctx.createGain();
@@ -340,20 +322,7 @@ function makeAudio() {
 /* ----- DOM data: the post list is the single source of truth ----- */
 
 function readPosts() {
-  return [...document.querySelectorAll('.post-list .post-row')].map((row) => {
-    const titleEl = row.querySelector('.title');
-    const clone = titleEl.cloneNode(true);
-    clone.querySelector('.draft-badge')?.remove();
-    return {
-      href: row.getAttribute('href'),
-      slug: slugOf(row.getAttribute('href')),
-      title: clone.textContent.trim().replace(/\s+/g, ' '),
-      desc: row.querySelector('.desc')?.textContent.trim() ?? '',
-      date: row.querySelector('time')?.textContent.trim() ?? '',
-      moons: 1 + ((row.querySelector('.desc')?.textContent.length ?? 0) % 3),
-      draft: !!titleEl.querySelector('.draft-badge'),
-    };
-  });
+  return readWorldPosts().map((post) => ({ ...post, moons: 1 + (post.desc.length % 3) }));
 }
 
 /* ----- textures & materials ----- */
@@ -812,8 +781,10 @@ function makeHud(n) {
       <div class="vh-stats" data-vh-stats></div>
     </div>
     <div class="vh-top" data-vh-top aria-hidden="true">system xandreed · ${n} planets</div>
+    <div class="vh-objective" data-vh-objective aria-live="polite"></div>
     <div class="vh-boss" data-vh-boss hidden aria-hidden="true"><span data-vh-boss-name>⌬ THE WARDEN</span><div><i data-vh-boss-fill></i></div></div>
     <div class="vh-corner">
+      <button type="button" data-game-log>◎ log</button>
       <button type="button" data-vh-tree-btn>⬡ tree</button>
       <button type="button" data-vh-reset title="stuck? recover the ship">⟲ reset</button>
       <button type="button" data-vh-mute aria-label="Toggle sound"></button>
@@ -865,6 +836,7 @@ export function mount() {
   const isWorld = location.pathname === '/' && !!document.querySelector('.post-list .post-row');
   const ac = new AbortController();
   const { signal } = ac;
+  const expedition = createExpedition('vector');
 
   const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
   renderer.setPixelRatio(Math.min(devicePixelRatio, coarse ? 1.5 : 1.75));
@@ -1035,6 +1007,10 @@ export function mount() {
   };
   const ARENA_R = 95;
   const audio = makeAudio();
+  const award = (id) => {
+    const feat = expedition.award(id);
+    if (feat) hud?.toast(`◎ field log — ${feat.name}`, 'ok');
+  };
   const keys = { thrust: false, brake: false, boost: false, fire: false, roll: 0 };
   const pointer = new THREE.Vector2(0, 0);
   const raycaster = new THREE.Raycaster();
@@ -1445,6 +1421,7 @@ export function mount() {
   function addScore(n) {
     score += n;
     if (score > best) best = store.best(score);
+    if (score >= 250) award('contact');
   }
 
   /* a dead burning thing takes its flame's material with it */
@@ -1918,6 +1895,8 @@ export function mount() {
       scrap = store.scrap(sc);
       addScore(gain);
       store.runLevel(1); // every portal gets harder from here on
+      award('riftbreaker');
+      if (run.level + 1 >= 3) award('deep-run');
       relabelPortals();
       audio.chime();
       const what =
@@ -2029,6 +2008,7 @@ export function mount() {
     cores -= n.cost;
     owned.add(id);
     store.own(id);
+    award('field-fit');
     Object.assign(stats, calcStats());
     if (id === 'shield') shield = stats.shieldMax;
     if (id === 'charges') shieldCharges = stats.shieldChargesMax;
@@ -2271,6 +2251,7 @@ export function mount() {
       charges: hud.querySelector('[data-vh-charges]'),
       boost: hud.querySelector('[data-vh-boost]'),
       stats: hud.querySelector('[data-vh-stats]'),
+      objective: hud.querySelector('[data-vh-objective]'),
       lock: hud.querySelector('[data-vh-lock]'),
       weap: hud.querySelector('[data-vh-weap]'),
       top: hud.querySelector('[data-vh-top]'),
@@ -2285,6 +2266,24 @@ export function mount() {
     };
     syncCluster();
     document.documentElement.dataset.world = 'on';
+    expedition.mount(hud.querySelector('[data-game-log]'), {
+      signal,
+      onToggle(open) {
+        if (open && document.pointerLockElement) document.exitPointerLock?.();
+        if (open) {
+          keys.thrust = keys.brake = keys.boost = keys.fire = false;
+          audio.thrust(false, false);
+        }
+        const tree = hud?.querySelector('[data-vh-tree]');
+        simPaused = open || (!!tree && !tree.hidden);
+        if (simPaused) audio.thrust(false, false);
+      },
+    });
+    if (visited.size >= 1) award('first-signal');
+    if (owned.size >= 1) award('field-fit');
+    if (best >= 250) award('contact');
+    if (store.runLevel() >= 1) award('riftbreaker');
+    if (store.runLevel() >= 3) award('deep-run');
 
     /* QA hook for headless steering/run tests — inert unless the flag is set */
     try {
@@ -2338,6 +2337,7 @@ export function mount() {
           note.remove();
         });
       }
+      award('first-signal');
     }
     const back = document.createElement('a');
     back.href = '/';
@@ -2844,12 +2844,9 @@ export function mount() {
     /* --- planets: moons, labels, soft repulsion, docking --- */
     let nearest = -1;
     let nearestD = Infinity;
+    const planetDistances = [];
     for (let i = 0; i < planets.length; i++) {
       const pl = planets[i];
-      /* constant-ish screen size for the nameplate */
-      const labelD = camera.position.distanceTo(pl.group.position);
-      const k = THREE.MathUtils.clamp(labelD / 55, 0.85, 3.8);
-      pl.label.scale.set(38 * k, 9.5 * k, 1);
       if (!reduced) {
         pl.wire.rotation.y += dt * 0.12;
         for (const m of pl.moons) {
@@ -2863,6 +2860,7 @@ export function mount() {
         }
       }
       const d = pl.group.position.distanceTo(ship.position);
+      planetDistances[i] = d;
       if (d < pl.radius + 2.5) {
         const push = tmpV2.copy(ship.position).sub(pl.group.position).normalize();
         ship.position.copy(pl.group.position).addScaledVector(push, pl.radius + 2.5);
@@ -2872,6 +2870,22 @@ export function mount() {
         nearestD = d;
         nearest = i;
       }
+    }
+
+    /* Nameplates are navigation aids, not skybox wallpaper. Only the
+       closest local signals stay open; the rest resolve as planets until
+       the player approaches them. This removes the wall-of-headlines that
+       used to bury the flight scene on first load. */
+    for (let i = 0; i < planets.length; i++) {
+      const pl = planets[i];
+      const d = planetDistances[i];
+      const visible = i === nearest || d < 74;
+      pl.label.visible = visible;
+      if (!visible) continue;
+      const labelD = camera.position.distanceTo(pl.group.position);
+      const k = THREE.MathUtils.clamp(labelD / 70, 0.72, 2.15);
+      pl.label.scale.set(25 * k, 6.25 * k, 1);
+      pl.label.material.opacity = THREE.MathUtils.clamp(1.25 - d / 105, 0.5, 1);
     }
 
     const wasDocked = docked;
@@ -3680,6 +3694,26 @@ export function mount() {
         els.bossFill.style.width = `${Math.max(0, (bu.hp / bu.hpMax) * 100)}%`;
       }
       els.top.textContent = `system xandreed · ${posts.length} planets · best ${best}`;
+      if (els.objective) {
+        const level = store.runLevel();
+        els.objective.textContent = run.active
+          ? run.phase === 'arena'
+            ? run.boss
+              ? `PRIMARY // break the warden · ${Math.max(0, Math.ceil(run.boss.userData.hp))} hull`
+              : `PRIMARY // clear wave ${run.wave}/3 · ${run.adds.length} contacts`
+            : run.kind === 'trial'
+              ? `PRIMARY // reach the finish · ${Math.round(run.t * 100)}%`
+              : `PRIMARY // survive the transit · ${Math.round(run.t * 100)}%`
+          : cores > 0
+            ? `UPGRADE READY // spend ${cores} ⬡ in the ability tree`
+            : visited.size === 0
+              ? 'FIRST SIGNAL // dock with a planet and open its article'
+              : score < 60
+                ? `CONTACT PROTOCOL // break asteroids · ${score}/60 score`
+                : level === 0
+                  ? 'SYSTEM EDGE // enter one of the three outer portals'
+                  : `DEEPER TRANSIT // beat any portal at level ${level + 1}`;
+      }
       if (lockTgt) {
         els.lock.textContent = `◈ lock ${Math.round(lockTgt.position.distanceTo(ship.position))}m`;
         els.lock.classList.add('on');

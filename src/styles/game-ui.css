@@ -1,0 +1,230 @@
+/* Shared cross-world progression overlay. Each game recolors the same
+   structure so switching worlds feels like one expedition, not three demos. */
+
+.game-log[hidden] {
+  display: none;
+}
+
+.game-log {
+  --game-log-bg: oklch(12% 0.02 165 / 0.96);
+  --game-log-card: oklch(16% 0.025 165);
+  --game-log-line: oklch(82% 0.16 155 / 0.35);
+  --game-log-accent: oklch(84% 0.18 155);
+  --game-log-text: oklch(94% 0.02 150);
+  --game-log-muted: oklch(70% 0.05 155);
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+  color: var(--game-log-text);
+}
+
+[data-style='sodium'] .game-log {
+  --game-log-bg: oklch(12% 0.05 292 / 0.94);
+  --game-log-card: oklch(18% 0.055 292);
+  --game-log-line: oklch(78% 0.14 60 / 0.32);
+  --game-log-accent: oklch(80% 0.15 60);
+  --game-log-text: oklch(95% 0.015 80);
+  --game-log-muted: oklch(72% 0.025 75);
+}
+
+[data-style='canopy'] .game-log {
+  --game-log-bg: oklch(28% 0.08 145 / 0.72);
+  --game-log-card: oklch(98% 0.018 120);
+  --game-log-line: oklch(58% 0.11 145 / 0.35);
+  --game-log-accent: oklch(54% 0.16 145);
+  --game-log-text: oklch(30% 0.08 145);
+  --game-log-muted: oklch(48% 0.055 145);
+}
+
+.game-log-backdrop {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  border: 0;
+  background: oklch(0% 0 0 / 0.58);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  cursor: default;
+}
+
+.game-log-card {
+  position: relative;
+  width: min(880px, calc(100vw - 2rem));
+  max-height: min(720px, calc(100dvh - 2rem));
+  overflow: auto;
+  padding: clamp(1rem, 2.5vw, 1.6rem);
+  background: var(--game-log-bg);
+  border: 1px solid var(--game-log-line);
+  border-radius: 18px;
+  box-shadow: 0 28px 90px oklch(0% 0 0 / 0.45);
+  font-family: var(--font-body);
+}
+
+[data-style='vector'] .game-log-card {
+  border-radius: 0;
+  font-family: 'VT323', monospace;
+  box-shadow: 0 0 70px oklch(84% 0.18 155 / 0.18);
+}
+
+.game-log-head,
+.game-log-world header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.game-log-head > div {
+  display: grid;
+  gap: 0.15rem;
+}
+
+.game-log-head small {
+  font-size: 0.68rem;
+  letter-spacing: 0.22em;
+  color: var(--game-log-muted);
+}
+
+.game-log-head b {
+  font-family: var(--font-display);
+  font-size: clamp(1.5rem, 3vw, 2.3rem);
+  font-weight: var(--display-weight);
+  color: var(--game-log-accent);
+  text-transform: uppercase;
+}
+
+.game-log-head button {
+  width: 2.5rem;
+  height: 2.5rem;
+  color: var(--game-log-text);
+  background: var(--game-log-card);
+  border: 1px solid var(--game-log-line);
+  border-radius: 50%;
+  cursor: pointer;
+}
+
+.game-log-summary {
+  display: grid;
+  gap: 0.45rem;
+  margin-top: 1rem;
+  font-size: 0.78rem;
+  letter-spacing: 0.08em;
+  color: var(--game-log-muted);
+}
+
+.game-log-summary > div {
+  height: 7px;
+  overflow: hidden;
+  background: color-mix(in oklch, var(--game-log-line), transparent 45%);
+  border-radius: 99px;
+}
+
+.game-log-summary i {
+  display: block;
+  width: 0;
+  height: 100%;
+  background: var(--game-log-accent);
+  transition: width 0.3s ease;
+}
+
+.game-log-worlds {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.8rem;
+  margin-top: 1.2rem;
+}
+
+.game-log-world {
+  padding: 0.8rem;
+  background: color-mix(in oklch, var(--game-log-card), transparent 8%);
+  border: 1px solid var(--game-log-line);
+  border-radius: 12px;
+}
+
+[data-style='vector'] .game-log-world {
+  border-radius: 0;
+}
+
+.game-log-world.current {
+  border-color: var(--game-log-accent);
+  box-shadow: inset 0 0 22px color-mix(in oklch, var(--game-log-accent), transparent 90%);
+}
+
+.game-log-world header b {
+  font-family: var(--font-display);
+  font-size: 0.82rem;
+  letter-spacing: 0.16em;
+  color: var(--game-log-accent);
+}
+
+.game-log-world header span {
+  font-size: 0.75rem;
+  color: var(--game-log-muted);
+}
+
+.game-log-world ol {
+  display: grid;
+  gap: 0.62rem;
+  margin: 0.8rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.game-log-world li {
+  display: grid;
+  grid-template-columns: 1rem 1fr;
+  gap: 0.45rem;
+  color: var(--game-log-muted);
+  opacity: 0.58;
+}
+
+.game-log-world li.done {
+  color: var(--game-log-text);
+  opacity: 1;
+}
+
+.game-log-world li > i {
+  font-style: normal;
+  color: var(--game-log-accent);
+}
+
+.game-log-world li > span {
+  display: grid;
+  gap: 0.08rem;
+}
+
+.game-log-world li b {
+  font-size: 0.8rem;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.game-log-world li small {
+  font-size: 0.72rem;
+  line-height: 1.35;
+}
+
+.game-log-card > p {
+  margin: 1rem 0 0;
+  font-size: 0.76rem;
+  color: var(--game-log-muted);
+}
+
+@media (max-width: 720px) {
+  .game-log-worlds {
+    grid-template-columns: 1fr;
+  }
+  .game-log-card {
+    max-height: calc(100dvh - 1rem);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .game-log-summary i {
+    transition: none;
+  }
+}

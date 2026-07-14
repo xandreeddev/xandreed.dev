@@ -35,6 +35,7 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
+import { createExpedition, hash01, hash32, mulberry, readWorldPosts } from './game-core.js';
 
 /* GTAOPass parks Points/Lines while rendering its G-buffer but forgets
    Sprites — any nearby sprite (dust puff, cloud) becomes an opaque quad in
@@ -69,6 +70,18 @@ const STAR_KEY = 'canopy-stars';
 const MUTE_KEY = 'canopy-mute';
 const FX_KEY = 'canopy-fx';
 const PLAYER_KEY = 'canopy-player'; // sessionStorage: position across visits
+
+/* Coins are forest renown now, not a counter without a consequence. Each
+   rank permanently strengthens the core kit while article talents continue
+   to unlock the expressive abilities. */
+const FOREST_RANKS = [
+  { need: 0, name: 'wayfarer', hp: 100, damage: 1, rage: 1, speed: 1 },
+  { need: 12, name: 'groveguard', hp: 115, damage: 1.08, rage: 1.1, speed: 1 },
+  { need: 35, name: 'thornwarden', hp: 130, damage: 1.18, rage: 1.2, speed: 1.04 },
+  { need: 75, name: 'wildheart', hp: 150, damage: 1.3, rage: 1.32, speed: 1.08 },
+];
+const forestRank = (coins) =>
+  [...FOREST_RANKS].reverse().find((entry) => coins >= entry.need) ?? FOREST_RANKS[0];
 
 /* talents unlock from articles read — chests opened grow the warrior */
 const POWERS = [
@@ -141,23 +154,6 @@ const store = {
   },
 };
 
-/* deterministic helpers — layout must look the same on every visit */
-const hash32 = (s) => {
-  let h = 2166136261;
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return h >>> 0;
-};
-const hash01 = (s) => hash32(s) / 4294967296;
-const mulberry = (seed) => () => {
-  seed = (seed + 0x6d2b79f5) | 0;
-  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
-  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-};
-
 /* bake a cheap AO gradient into vertex colors: undersides and crevices
    darken, tops stay lit — multiplies with instance colors for free */
 function bakeVertexAO(geo, minY, maxY, floor = 0.55) {
@@ -174,21 +170,8 @@ function bakeVertexAO(geo, minY, maxY, floor = 0.55) {
   return geo;
 }
 
-const slugOf = (href) => href?.match(/\/(?:posts|drafts)\/([^/]+)\/?/)?.[1] ?? null;
-
 function readPosts() {
-  return [...document.querySelectorAll('.post-list .post-row')].map((row) => {
-    const titleEl = row.querySelector('.title');
-    const clone = titleEl.cloneNode(true);
-    clone.querySelector('.draft-badge')?.remove();
-    return {
-      href: row.getAttribute('href'),
-      slug: slugOf(row.getAttribute('href')),
-      title: clone.textContent.trim().replace(/\s+/g, ' '),
-      date: row.querySelector('time')?.textContent.trim() ?? '',
-      draft: !!titleEl.querySelector('.draft-badge'),
-    };
-  });
+  return readWorldPosts();
 }
 
 /* ----- synth audio: chirpy adventure sounds, no sample assets ----- */
@@ -200,7 +183,7 @@ function makeAudio() {
 
   const ensure = () => {
     if (!ctx) {
-      const AC = window.AudioContext ?? window.webkitAudioContext;
+      const AC = window.AudioContext ?? Reflect.get(window, 'webkitAudioContext');
       if (!AC) return;
       ctx = new AC();
       master = ctx.createGain();
@@ -636,12 +619,13 @@ const HELP = coarse
   ? 'stick runs · A jump · B charge · ⚔ attack · 🛡 hold to block · drag looks · pinch zooms · ⟲ if stuck'
   : 'WASD run · mouse looks (esc frees it) · space jump · click/F attack · RMB/C block · E cyclone · Q slam · shift charge · R reset';
 
-function makeHud(powers, coins, stars, total) {
+function makeHud(coins, stars, total) {
   const hud = document.createElement('div');
   hud.className = 'canopy-hud';
   hud.innerHTML = `
     <div class="cp-meta">
       <div><span class="cp-coin">●</span> <b data-cp-coins>${coins}</b> &nbsp; ★ <b data-cp-stars>${stars}/3</b> &nbsp; ⚿ <b data-cp-read>0/${total}</b></div>
+      <div class="cp-rank" data-cp-rank></div>
       <div class="cp-vitals">
         <div class="cp-bar cp-hp" title="health"><i data-cp-hp></i></div>
         <div class="cp-bar cp-rage" title="rage — fuels the ultimate"><i data-cp-rage></i></div>
@@ -652,10 +636,11 @@ function makeHud(powers, coins, stars, total) {
       </div>
       <div class="cp-powers" data-cp-powers></div>
     </div>
-    <div class="cp-corner"><button type="button" data-cp-reset aria-label="Respawn" title="stuck? respawn">⟲ reset</button><button type="button" data-cp-fx aria-label="Toggle fancy rendering"></button><button type="button" data-cp-mute aria-label="Toggle sound"></button></div>
+    <div class="cp-corner"><button type="button" data-game-log>◎ log</button><button type="button" data-cp-reset aria-label="Respawn" title="stuck? respawn">⟲ reset</button><button type="button" data-cp-fx aria-label="Toggle fancy rendering"></button><button type="button" data-cp-mute aria-label="Toggle sound"></button></div>
     <div class="cp-toasts" data-cp-toasts aria-live="polite"></div>
     <div class="cp-bossbar" data-cp-bossbar hidden><b data-cp-bossname></b><div class="cp-bar cp-bosshp"><i data-cp-bosshp></i></div></div>
     <div class="cp-course" data-cp-course hidden></div>
+    <div class="cp-quest" data-cp-quest></div>
     <div class="cp-card" data-cp-card hidden></div>
     <div class="cp-help" aria-hidden="true">${HELP}</div>
     <div class="cp-overlay" data-cp-overlay><b>⚔ the deep forest</b><span data-cp-overlay-sub>growing the forest…</span></div>
@@ -690,6 +675,7 @@ export function mount() {
   const isWorld = location.pathname === '/' && !!document.querySelector('.post-list .post-row');
   const ac = new AbortController();
   const { signal } = ac;
+  const expedition = createExpedition('canopy');
 
   /* article pages: record the read (this is how talents grow) + way home */
   if (!isWorld) {
@@ -715,6 +701,8 @@ export function mount() {
           note.remove();
         });
       }
+      expedition.award('first-treasure');
+      if (store.read().size >= 3) expedition.award('awakened');
     }
     const back = document.createElement('a');
     back.href = '/';
@@ -738,6 +726,7 @@ export function mount() {
 
   const posts = readPosts();
   const read = store.read();
+  const startingCoins = store.coins();
   const powerOn = (id) => {
     const p = POWERS.find((x) => x.id === id);
     return !!p && read.size >= p.need;
@@ -874,6 +863,12 @@ export function mount() {
   let raf = 0;
   const clock = new THREE.Clock();
   const audio = makeAudio();
+  let gamePaused = false;
+  let currentRank = forestRank(startingCoins);
+  const award = (id) => {
+    const feat = expedition.award(id);
+    if (feat) hud?.toast(`◎ field log — ${feat.name}`, 'power');
+  };
 
   renderer.domElement.addEventListener(
     'webglcontextlost',
@@ -2096,8 +2091,8 @@ export function mount() {
   const ULT_DUR = 1.7;
 
   const combat = {
-    hp: 100,
-    maxHp: 100,
+    hp: currentRank.hp,
+    maxHp: currentRank.hp,
     rage: 0,
     iframes: 0,
     sinceHurt: 99,
@@ -2117,7 +2112,7 @@ export function mount() {
     chargeHits: new Set(),
   };
   const busy = () => combat.atkT > 0 || combat.skillT > 0 || combat.ultT > 0;
-  const dmgMul = () => (powerOn('berserk') ? 1.35 : 1);
+  const dmgMul = () => (powerOn('berserk') ? 1.35 : 1) * currentRank.damage;
 
   let shake = 0;
   let hurtFlash = 0;
@@ -2259,7 +2254,7 @@ export function mount() {
     const kb = foe.boss ? 1.2 : 7;
     foe.kx += (dx / d) * kb;
     foe.kz += (dz / d) * kb;
-    combat.rage = Math.min(100, combat.rage + (foe.boss ? 10 : 8));
+    combat.rage = Math.min(100, combat.rage + (foe.boss ? 10 : 8) * currentRank.rage);
     popDamage(foe.group.position.x, foe.group.position.y + (foe.boss ? 3.6 : 1.4), foe.group.position.z, String(dealt), popColor);
     puffAt(foe.group.position.x, foe.group.position.y + 1, foe.group.position.z, 0xffd1b8, 0.8, 0.5);
     audio.hit();
@@ -2282,7 +2277,7 @@ export function mount() {
     while (dAng < -Math.PI) dAng += Math.PI * 2;
     if (combat.blocking && Math.abs(dAng) < 1.25) {
       audio.block();
-      combat.rage = Math.min(100, combat.rage + 6);
+      combat.rage = Math.min(100, combat.rage + 6 * currentRank.rage);
       puffAt(player.position.x + Math.sin(facing) * 0.6, player.position.y + 1.1, player.position.z + Math.cos(facing) * 0.6, 0xc8e6ff, 0.7, 0.4);
       popDamage(player.position.x, player.position.y + 2, player.position.z, 'block', '#9adcf0');
       return;
@@ -2716,7 +2711,7 @@ export function mount() {
   let facing = 0;
   let squash = 0;
   let inCourse = -1; // -1 = hub, 0..2 = arena idx
-  let coinCount = store.coins();
+  let coinCount = startingCoins;
   let camYaw = 0.6;
   let camPitch = 0.38;
   let camDist = 11;
@@ -3113,6 +3108,28 @@ export function mount() {
     if (readEl) readEl.textContent = `${read.size}/${posts.length}`;
   }
 
+  function syncProgress() {
+    if (!hud?.els) return;
+    const rankIndex = FOREST_RANKS.findIndex((entry) => entry.name === currentRank.name);
+    const nextRank = FOREST_RANKS[rankIndex + 1];
+    hud.els.rank.textContent = nextRank
+      ? `rank ${rankIndex + 1} · ${currentRank.name} · ${coinCount}/${nextRank.need} renown`
+      : `rank ${rankIndex + 1} · ${currentRank.name} · max renown`;
+    const unread = posts.filter((post) => post.slug && !read.has(post.slug)).length;
+    const nextPower = POWERS.find((power) => power.need > read.size);
+    const stars = store.stars().length;
+    hud.els.quest.textContent =
+      inCourse >= 0
+        ? arenas[inCourse].cleared
+          ? 'QUEST · claim the star and return to the forest'
+          : `QUEST · defeat ${BOSS_NAMES[inCourse]}`
+        : unread > 0
+          ? `QUEST · ${unread} sealed chest${unread === 1 ? '' : 's'} remain${nextPower ? ` · ${nextPower.name} at ⚿${nextPower.need}` : ''}`
+          : stars < 3
+            ? `QUEST · claim the ${3 - stars} remaining boss star${3 - stars === 1 ? '' : 's'}`
+            : 'QUEST COMPLETE · the deep forest knows your name';
+  }
+
   function syncVitals() {
     if (!hud?.els) return;
     hud.els.hp.style.width = `${(combat.hp / combat.maxHp) * 100}%`;
@@ -3134,11 +3151,10 @@ export function mount() {
   /* ----- physics + game loop ----- */
 
   const tmpV = new THREE.Vector3();
-  const tmpV2 = new THREE.Vector3();
   const camLook = new THREE.Vector3(); // dedicated — never aliases the scratch
   let hudTimer = 0;
 
-  const maxRun = () => (powerOn('berserk') ? 15 : 13);
+  const maxRun = () => (powerOn('berserk') ? 15 : 13) * currentRank.speed;
   const jumpV = () => (powerOn('berserk') ? 17.5 : 15.5);
 
   /* highest support under the player's feet. refY must be the PRE-step y:
@@ -3171,6 +3187,12 @@ export function mount() {
   function frame() {
     const dt = Math.min(clock.getDelta(), 0.05);
     const time = clock.elapsedTime;
+
+    if (gamePaused) {
+      composer.render();
+      raf = requestAnimationFrame(frame);
+      return;
+    }
 
     /* --- movers shift their boxes (and whoever stands on them) --- */
     for (const b of movers) {
@@ -3510,7 +3532,17 @@ export function mount() {
         puffAt(c.position.x, c.position.y, c.position.z, 0xffd766, 0.7, 1.4);
         scene.remove(c);
         coins.splice(i, 1);
+        const previousRank = currentRank;
         coinCount = store.coins(1);
+        currentRank = forestRank(coinCount);
+        if (currentRank.name !== previousRank.name) {
+          const hpGain = currentRank.hp - combat.maxHp;
+          combat.maxHp = currentRank.hp;
+          combat.hp = Math.min(combat.maxHp, combat.hp + hpGain);
+          audio.star();
+          hud?.toast(`renown rank up — ${currentRank.name}`, 'power');
+        }
+        if (coinCount >= 25) award('trailguard');
         audio.coin();
         if (hud?.els) hud.els.coins.textContent = coinCount;
       }
@@ -3527,6 +3559,8 @@ export function mount() {
       if (tmpV.lengthSq() < 3.2) {
         st.mesh.visible = false;
         store.stars(st.idx);
+        award('starbound');
+        if (store.stars().length >= 3) award('crownkeeper');
         audio.star();
         hud?.toast(`★ the star of ${BOSS_NAMES[st.idx]} is yours!`, 'gold');
         if (hud?.els) hud.els.stars.textContent = `${store.stars().length}/3`;
@@ -3727,6 +3761,27 @@ export function mount() {
         break;
       }
     }
+    /* Trunks need the same camera contract as hills. Intersect the boom
+       segment analytically with each nearby tree cylinder and stop just in
+       front of the first one; otherwise an ancient can cover half the
+       screen while the player fights behind it. */
+    const flatDirSq = dirX * dirX + dirZ * dirZ;
+    for (const tree of treeCols) {
+      const tx = tree.x - headX;
+      const tz = tree.z - headZ;
+      const along = (tx * dirX + tz * dirZ) / flatDirSq;
+      if (along <= 0.6 || along >= clear) continue;
+      const sideX = tx - dirX * along;
+      const sideZ = tz - dirZ * along;
+      const radius = tree.r + 0.55;
+      const sideSq = sideX * sideX + sideZ * sideZ;
+      if (sideSq >= radius * radius) continue;
+      const yAt = headY + dirY * along;
+      const base = tree.y ?? 0;
+      if (yAt < base - 0.4 || yAt > base + tree.r * 7.5) continue;
+      const entry = Math.sqrt((radius * radius - sideSq) / flatDirSq);
+      clear = Math.max(0.8, along - entry - 0.3);
+    }
     const pull = camDist - clear;
     camPull = pull > camPull ? pull : camPull + (pull - camPull) * (1 - Math.exp(-dt * 2.2));
     const eff = Math.max(0.8, camDist - camPull);
@@ -3748,6 +3803,7 @@ export function mount() {
       hudTimer = 0;
       syncVitals();
       syncKit();
+      syncProgress();
     }
 
     composer.render();
@@ -3775,7 +3831,7 @@ export function mount() {
       m.map = tex;
       m.needsUpdate = true;
     }
-    hud = makeHud(POWERS, coinCount, store.stars().length, posts.length);
+    hud = makeHud(coinCount, store.stars().length, posts.length);
     hud.els = {
       coins: hud.querySelector('[data-cp-coins]'),
       stars: hud.querySelector('[data-cp-stars]'),
@@ -3790,11 +3846,30 @@ export function mount() {
       kitUlt: hud.querySelector('[data-cp-k="ult"]'),
       cdSkill: hud.querySelector('[data-cp-cd="skill"]'),
       overlaySub: hud.querySelector('[data-cp-overlay-sub]'),
+      rank: hud.querySelector('[data-cp-rank]'),
+      quest: hud.querySelector('[data-cp-quest]'),
     };
     renderPowers();
     syncVitals();
     syncKit();
+    syncProgress();
     document.documentElement.dataset.world = 'on';
+    expedition.mount(hud.querySelector('[data-game-log]'), {
+      signal,
+      onToggle(open) {
+        gamePaused = open;
+        if (open) {
+          if (document.pointerLockElement) document.exitPointerLock?.();
+          for (const key of Object.keys(keys)) keys[key] = false;
+          combat.blocking = false;
+        }
+      },
+    });
+    if (read.size >= 1) award('first-treasure');
+    if (read.size >= 3) award('awakened');
+    if (coinCount >= 25) award('trailguard');
+    if (store.stars().length >= 1) award('starbound');
+    if (store.stars().length >= 3) award('crownkeeper');
     bindInput();
     if (inCourse >= 0) {
       const el = hud.els.course;
@@ -3811,7 +3886,7 @@ export function mount() {
       const assets = await loadAssets(signal);
       if (signal.aborted) return;
       toonify(assets.hero.scene, toneRamp);
-      const heroScale = normalizeHeight(assets.hero.scene, 1.72);
+      normalizeHeight(assets.hero.scene, 1.72);
       body.remove(placeholder);
       placeholder.geometry.dispose();
       placeholder.material.dispose();
@@ -3915,6 +3990,3 @@ export function mount() {
 
   return { unmount };
 }
-
-
-

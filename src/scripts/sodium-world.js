@@ -30,11 +30,11 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { Water } from 'three/addons/objects/Water.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+import { createExpedition, hash01, hash32, mulberry, readWorldPosts } from './game-core.js';
 
 /* "purple hour", not navy night — shadows must read as color, render-style */
 const NIGHT = 0x191036;
 const SODIUM = 0xffb45e;
-const CYANL = 0xcfe8ff;
 const ROAD_R = 140;
 const ROAD_W = 8; // half-width
 const LAKE_R = 72;
@@ -45,6 +45,21 @@ const coarse = matchMedia('(pointer: coarse)').matches;
 const FOUND_KEY = 'sodium-found';
 const CAR_KEY = 'sodium-car'; // sessionStorage: car state across page visits
 const MUTE_KEY = 'sodium-mute';
+
+/* Discoveries tune the car instead of being a passive counter. The first
+   exit unlocks overdrive; later roadbook tiers add torque, top speed, and
+   off-road composure without invalidating the underlying vehicle physics. */
+const ROAD_TUNES = [
+  { need: 0, name: 'learner', torque: 1, vmax: 46, offroad: 0.9 },
+  { need: 1, name: 'roamer', torque: 1.08, vmax: 48, offroad: 0.82 },
+  { need: 5, name: 'rally', torque: 1.2, vmax: 51, offroad: 0.7 },
+  { need: 10, name: 'midnight', torque: 1.32, vmax: 54, offroad: 0.56 },
+  { need: 20, name: 'legend', torque: 1.45, vmax: 57, offroad: 0.46 },
+];
+const roadTune = (found, total = 20) => {
+  if (total > 0 && found >= total) return { ...ROAD_TUNES.at(-1), need: total };
+  return [...ROAD_TUNES.slice(0, -1)].reverse().find((entry) => found >= entry.need) ?? ROAD_TUNES[0];
+};
 
 const store = {
   found() {
@@ -81,23 +96,6 @@ const store = {
   },
 };
 
-const hash32 = (s) => {
-  let h = 2166136261;
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return h >>> 0;
-};
-const hash01 = (s) => hash32(s) / 4294967296;
-/* deterministic PRNG for the seeded stunt strips */
-const mulberry = (seed) => () => {
-  seed = (seed + 0x6d2b79f5) | 0;
-  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
-  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-};
-
 /* bake a cheap AO gradient into vertex colors: undersides darken, tops
    stay lit — multiplies with instance colors for free */
 function bakeVertexAO(geo, minY, maxY, floor = 0.55) {
@@ -114,22 +112,8 @@ function bakeVertexAO(geo, minY, maxY, floor = 0.55) {
   return geo;
 }
 
-const slugOf = (href) => href?.match(/\/posts\/([^/]+)\/?/)?.[1] ?? null;
-
 function readPosts() {
-  return [...document.querySelectorAll('.post-list .post-row')].map((row) => {
-    const titleEl = row.querySelector('.title');
-    const clone = titleEl.cloneNode(true);
-    clone.querySelector('.draft-badge')?.remove();
-    return {
-      href: row.getAttribute('href'),
-      slug: slugOf(row.getAttribute('href')),
-      title: clone.textContent.trim().replace(/\s+/g, ' '),
-      desc: row.querySelector('.desc')?.textContent.trim() ?? '',
-      date: row.querySelector('time')?.textContent.trim() ?? '',
-      draft: !!titleEl.querySelector('.draft-badge'),
-    };
-  });
+  return readWorldPosts();
 }
 
 /* ----- synth audio: engine bed, skid, chimes — no assets ----- */
@@ -145,7 +129,7 @@ function makeAudio() {
 
   const ensure = () => {
     if (!ctx) {
-      const AC = window.AudioContext ?? window.webkitAudioContext;
+      const AC = window.AudioContext ?? Reflect.get(window, 'webkitAudioContext');
       if (!AC) return;
       ctx = new AC();
       master = ctx.createGain();
@@ -561,16 +545,18 @@ function billboardTexture(post, i, found) {
 
 /* iPad gets the same legend as desktop — it just spells the touch binds */
 const HELP = coarse
-  ? 'stick steers · ▲ gas latches · ⊕ drift · pull in to read · ⟲ if stuck'
-  : 'W gas · S brake · A/D steer · space drift · ↵ read at an exit · R reset · M sound';
+  ? 'stick steers · ▲ gas latches · ⚡ overdrive · ⊕ drift · pull in to read · ⟲ if stuck'
+  : 'W gas · S brake · A/D steer · shift overdrive · space drift · ↵ read · R reset · M sound';
 
 function makeHud(total, foundCount) {
   const hud = document.createElement('div');
   hud.className = 'sodium-hud';
   hud.innerHTML = `
-    <div class="sd-meta"><b>night drive</b><span data-sd-docs>docs ${foundCount}/${total} discovered</span><span data-sd-pins></span></div>
-    <div class="sd-corner"><button type="button" data-sd-reset aria-label="Reset to road" title="stuck? back to the road">⟲ reset</button><button type="button" data-sd-mute aria-label="Toggle sound"></button></div>
+    <div class="sd-meta"><b>night drive</b><span data-sd-rank></span><span data-sd-docs>docs ${foundCount}/${total} discovered</span><span data-sd-pins></span></div>
+    <div class="sd-route" data-sd-route><small>NEXT EXIT</small><b data-sd-route-main>scanning…</b><span data-sd-route-sub></span></div>
+    <div class="sd-corner"><button type="button" data-game-log>◎ log</button><button type="button" data-sd-reset aria-label="Reset to road" title="stuck? back to the road">⟲ reset</button><button type="button" data-sd-mute aria-label="Toggle sound"></button></div>
     <div class="sd-speed" data-sd-gauge><div><b data-sd-speed>0</b><span>km/h</span></div></div>
+    <div class="sd-nitro" data-sd-nitro><span>overdrive</span><div><i data-sd-nitro-fill></i></div></div>
     <div class="sd-toasts" data-sd-toasts aria-live="polite"></div>
     <div class="sd-dock" data-sd-dock hidden></div>
     <div class="sd-help" aria-hidden="true">${HELP}</div>
@@ -583,6 +569,7 @@ function makeHud(total, foundCount) {
       coarse
         ? `<div class="sd-stick" data-sd-stick hidden><i></i></div>
     <div class="sd-cluster" data-sd-cluster>
+      <button type="button" data-sd-boost>⚡ boost</button>
       <button type="button" data-sd-drift>⊕ drift</button>
       <button type="button" data-sd-brake>▼ brake</button>
       <button type="button" data-sd-gas>▲ gas</button>
@@ -607,6 +594,7 @@ export function mount() {
   const isWorld = location.pathname === '/' && !!document.querySelector('.post-list .post-row');
   const ac = new AbortController();
   const { signal } = ac;
+  const expedition = createExpedition('sodium');
 
   /* article pages: no renderer at all — the CSS carries the page. Record
      the visit as a discovery and offer the road back. */
@@ -617,6 +605,7 @@ export function mount() {
         sessionStorage.setItem('sodium-at', slug);
       } catch {}
       store.find(slug);
+      expedition.award('first-exit');
     }
     const back = document.createElement('a');
     back.href = '/';
@@ -730,6 +719,11 @@ export function mount() {
   let raf = 0;
   const clock = new THREE.Clock();
   const audio = makeAudio();
+  let gamePaused = false;
+  const award = (id) => {
+    const feat = expedition.award(id);
+    if (feat) hud?.toast(`◎ field log — ${feat.name}`, 'ok');
+  };
 
   renderer.domElement.addEventListener(
     'webglcontextlost',
@@ -1608,6 +1602,27 @@ export function mount() {
     tail.position.set(0, 1.18, -2.12);
     body.add(tail);
 
+    /* Overdrive is readable on the car, not just in the HUD: twin cool
+       exhaust blooms cut against the sodium palette while boost is held. */
+    const nitroFlames = [];
+    for (const sx of [-0.48, 0.48]) {
+      const flame = new THREE.Sprite(
+        new THREE.SpriteMaterial({
+          map: glowTexture('#6ad8ff'),
+          color: 0x9fe8ff,
+          transparent: true,
+          opacity: 0.9,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        }),
+      );
+      flame.position.set(sx, 0.46, -2.35);
+      flame.scale.set(0.55, 1.9, 1);
+      flame.visible = false;
+      car.add(flame);
+      nitroFlames.push(flame);
+    }
+
     /* chunky two-tone wheels: dark tire + cream hub */
     const tireGeo = new THREE.CylinderGeometry(0.52, 0.52, 0.44, 14);
     tireGeo.rotateZ(Math.PI / 2);
@@ -1693,7 +1708,7 @@ export function mount() {
     car.add(fill);
 
     car.add(body);
-    car.userData = { body, wheels, steerPivots, tail };
+    car.userData = { body, wheels, steerPivots, tail, nitroFlames };
     return car;
   }
 
@@ -1753,7 +1768,19 @@ export function mount() {
   const vel = new THREE.Vector3(); // chassis velocity, mirrored each frame
   let steer = 0;
   let foundCount = posts.filter((p) => p.slug && found.has(p.slug)).length;
-  const keys = { gas: false, brake: false, drift: false };
+  let tune = roadTune(foundCount, posts.length);
+  let nitro = 100;
+  const keys = { gas: false, brake: false, drift: false, boost: false };
+
+  const refreshTune = (announce = false) => {
+    const previous = tune;
+    tune = roadTune(foundCount, posts.length);
+    if (announce && tune.name !== previous.name) {
+      nitro = 100;
+      audio.chime();
+      hud?.toast(`roadbook rank up — ${tune.name} tune installed`, 'ok');
+    }
+  };
 
   const roadPoint = (a) => new THREE.Vector3(Math.cos(a) * ROAD_R, 0, Math.sin(a) * ROAD_R);
   const bbAngle = (i, slug) => (i / posts.length) * Math.PI * 2 + hash01(slug ?? String(i)) * 0.3;
@@ -1828,6 +1855,7 @@ export function mount() {
         pinsDown++;
         if (hud?.els?.pins) hud.els.pins.textContent = `pins ${pinsDown}/${pinsTotal}`;
         if (pinsDown === pinsTotal) hud?.toast('every pin down — strike!', 'ok');
+        if (pinsDown === pinsTotal) award('strike');
       }
       audio.clack();
     } else if (p.isCone) {
@@ -2149,6 +2177,7 @@ export function mount() {
       else if (['a', 'A', 'ArrowLeft'].includes(k)) keys.left = v;
       else if (['d', 'D', 'ArrowRight'].includes(k)) keys.right = v;
       else if (k === ' ') keys.drift = v;
+      else if (k === 'Shift') keys.boost = v;
       else return false;
       return true;
     };
@@ -2252,6 +2281,7 @@ export function mount() {
     };
     bindHold('[data-sd-brake]', () => (keys.brake = true), () => (keys.brake = false));
     bindHold('[data-sd-drift]', () => (keys.drift = true), () => (keys.drift = false));
+    bindHold('[data-sd-boost]', () => (keys.boost = true), () => (keys.boost = false));
 
     hud?.querySelector('[data-sd-dock]')?.addEventListener(
       'click',
@@ -2304,7 +2334,6 @@ export function mount() {
 
   debugHook({ placeCar, props, ramps });
 
-  const VMAX = 46;
   const tmpV = new THREE.Vector3();
   const tmpV2 = new THREE.Vector3();
   const camLook = new THREE.Vector3(); // never aliases fwd/tmpV
@@ -2336,6 +2365,12 @@ export function mount() {
     const dt = Math.min(clock.getDelta(), 0.05);
     const time = clock.elapsedTime;
 
+    if (gamePaused) {
+      composer.render();
+      raf = requestAnimationFrame(frame);
+      return;
+    }
+
     /* --- driving: feed the RaycastVehicle, then let cannon integrate --- */
     const steerTarget = stick.id >= 0 ? -stick.x : (keys.left ? 1 : 0) + (keys.right ? -1 : 0);
     steer = THREE.MathUtils.lerp(steer, THREE.MathUtils.clamp(steerTarget, -1, 1), 1 - Math.exp(-dt * 8));
@@ -2359,7 +2394,10 @@ export function mount() {
 
     /* engine / brake / reverse — AWD: per-wheel force stays under the
        traction cap, so the punch arrives instead of vaporizing as spin */
-    const F = 950;
+    const boosting = keys.boost && keys.gas && foundCount >= 1 && nitro > 0.5;
+    if (boosting) nitro = Math.max(0, nitro - dt * 28);
+    else nitro = Math.min(100, nitro + dt * (keys.gas ? 8 : 16));
+    const F = 950 * tune.torque * (boosting ? 1.65 : 1);
     let engine = 0;
     if (keys.gas) engine = -F;
     else if (keys.brake && speedAlong <= 1) engine = F * 0.55; // reverse
@@ -2376,13 +2414,14 @@ export function mount() {
     const radial = Math.hypot(chassisBody.position.x, chassisBody.position.z);
     const offroad = Math.abs(radial - ROAD_R) > ROAD_W + 1.2;
     if (offroad && !airborne) {
-      const k = Math.exp(-dt * 0.9);
+      const k = Math.exp(-dt * tune.offroad);
       chassisBody.velocity.x *= k;
       chassisBody.velocity.z *= k;
     }
 
     /* top speed + soft world edge */
-    if (speed > VMAX) chassisBody.velocity.scale(VMAX / speed, chassisBody.velocity);
+    const vmax = tune.vmax + (boosting ? 13 : 0);
+    if (speed > vmax) chassisBody.velocity.scale(vmax / speed, chassisBody.velocity);
     if (radial > 560) {
       tmpV2.copy(car.position).setY(0).normalize();
       chassisBody.velocity.x -= tmpV2.x * dt * 30;
@@ -2418,6 +2457,7 @@ export function mount() {
       }
       if (airT > 0.5)
         hud?.toast(`air ${airT.toFixed(1)}s${airT > 1.1 ? ' — send it!' : ''}`, airT > 1.1 ? 'ok' : '');
+      if (airT > 1.1) award('send-it');
       airT = 0;
     }
 
@@ -2495,13 +2535,14 @@ export function mount() {
           pinsDown++;
           if (hud?.els?.pins) hud.els.pins.textContent = `pins ${pinsDown}/${pinsTotal}`;
           if (pinsDown === pinsTotal) hud?.toast('every pin down — strike!', 'ok');
+          if (pinsDown === pinsTotal) award('strike');
         }
       }
     }
 
     /* suspension feel: the REAL chassis rolls and pitches now — only the
        landing squash and wheel cosmetics remain hand-animated */
-    const { body, wheels, steerPivots, tail } = car.userData;
+    const { body, wheels, steerPivots, tail, nitroFlames } = car.userData;
     squash = Math.max(0, squash - dt * 2.8);
     body.scale.y = 1 - 0.2 * squash;
     body.position.y = -0.09 * squash;
@@ -2509,6 +2550,11 @@ export function mount() {
     for (const p of steerPivots)
       p.rotation.y = THREE.MathUtils.lerp(p.rotation.y, steer * 0.42, 1 - Math.exp(-dt * 10));
     tail.material.emissiveIntensity = keys.brake ? 3.4 : 1.4;
+    for (let i = 0; i < nitroFlames.length; i++) {
+      const flame = nitroFlames[i];
+      flame.visible = boosting;
+      if (boosting) flame.scale.y = 1.7 + Math.sin(time * 31 + i) * 0.35;
+    }
 
     /* sideways velocity = the slide the skid sound and smoke react to */
     const right = tmpV2.set(1, 0, 0).applyQuaternion(car.quaternion);
@@ -2606,6 +2652,10 @@ export function mount() {
         bb.panel.material.needsUpdate = true;
         bb.beam.visible = false;
         foundCount++;
+        refreshTune(true);
+        award('first-exit');
+        if (foundCount >= 5) award('roadbook');
+        if (foundCount >= posts.length) award('night-legend');
         audio.chime();
         hud?.toast(`doc discovered — ${bb.post.title}`, 'ok');
       }
@@ -2664,7 +2714,7 @@ export function mount() {
     camLook.copy(car.position).addScaledVector(fwd, 7);
     camLook.y = car.position.y + 1.4;
     camera.lookAt(camLook);
-    const targetFov = 62 + (speed / VMAX) * 13;
+    const targetFov = 62 + (speed / vmax) * 13 + (boosting ? 3 : 0);
     if (Math.abs(camera.fov - targetFov) > 0.1) {
       camera.fov = THREE.MathUtils.lerp(camera.fov, targetFov, 1 - Math.exp(-dt * 3));
       camera.updateProjectionMatrix();
@@ -2675,8 +2725,34 @@ export function mount() {
       hudTimer = 0;
       const kmh = Math.round(speed * 3.2);
       hud.els.speed.textContent = kmh;
-      hud.els.gauge.style.setProperty('--v', String(Math.min(100, (speed / VMAX) * 100)));
+      hud.els.gauge.style.setProperty('--v', String(Math.min(100, (speed / vmax) * 100)));
       hud.els.docs.textContent = `docs ${foundCount}/${posts.length} discovered`;
+      hud.els.rank.textContent = `${tune.name} tune${foundCount < 1 ? ' · discover 1 doc to unlock overdrive' : ''}`;
+      hud.els.nitro.style.width = `${nitro}%`;
+      hud.els.nitroWrap.classList.toggle('locked', foundCount < 1);
+      if (hud.els.boostBtn) hud.els.boostBtn.disabled = foundCount < 1;
+      let next = null;
+      let nextD = Infinity;
+      for (const bb of billboards) {
+        if (bb.found) continue;
+        const dx = bb.group.position.x - car.position.x;
+        const dz = bb.group.position.z - car.position.z;
+        const d = Math.hypot(dx, dz);
+        if (d < nextD) {
+          nextD = d;
+          next = { bb, dx, dz };
+        }
+      }
+      if (next) {
+        const targetA = Math.atan2(next.dx, next.dz);
+        const delta = Math.atan2(Math.sin(targetA - carA), Math.cos(targetA - carA));
+        const arrow = Math.abs(delta) < 0.3 ? '↑' : delta > 0 ? '↗' : '↖';
+        hud.els.routeMain.textContent = `${arrow} EXIT ${String(next.bb.idx + 1).padStart(2, '0')} · ${Math.round(nextD)}m`;
+        hud.els.routeSub.textContent = next.bb.post.title;
+      } else {
+        hud.els.routeMain.textContent = '◆ ROADBOOK COMPLETE';
+        hud.els.routeSub.textContent = 'free drive · chase stunts and field-log feats';
+      }
     }
 
     composer.render();
@@ -2710,9 +2786,29 @@ export function mount() {
       gauge: hud.querySelector('[data-sd-gauge]'),
       docs: hud.querySelector('[data-sd-docs]'),
       pins: hud.querySelector('[data-sd-pins]'),
+      rank: hud.querySelector('[data-sd-rank]'),
+      nitro: hud.querySelector('[data-sd-nitro-fill]'),
+      nitroWrap: hud.querySelector('[data-sd-nitro]'),
+      boostBtn: hud.querySelector('[data-sd-boost]'),
+      routeMain: hud.querySelector('[data-sd-route-main]'),
+      routeSub: hud.querySelector('[data-sd-route-sub]'),
     };
     if (hud.els.pins) hud.els.pins.textContent = `pins ${pinsDown}/${pinsTotal}`;
     document.documentElement.dataset.world = 'on';
+    expedition.mount(hud.querySelector('[data-game-log]'), {
+      signal,
+      onToggle(open) {
+        gamePaused = open;
+        if (open) {
+          keys.gas = keys.brake = keys.drift = keys.boost = false;
+          hud.querySelector('[data-sd-gas]')?.classList.remove('on');
+          audio.engine(0, 0);
+        }
+      },
+    });
+    if (foundCount >= 1) award('first-exit');
+    if (foundCount >= 5) award('roadbook');
+    if (foundCount >= posts.length) award('night-legend');
     bindInput();
     camera.position.copy(car.position).add(new THREE.Vector3(0, 3.6, -10));
     raf = requestAnimationFrame(frame);
