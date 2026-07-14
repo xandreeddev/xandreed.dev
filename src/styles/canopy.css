@@ -265,6 +265,15 @@
   color: oklch(68% 0.14 85);
 }
 
+.canopy-hud .cp-rank {
+  font-family: 'Nunito Variable', sans-serif;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: oklch(45% 0.11 85);
+  text-transform: uppercase;
+}
+
 .canopy-hud .cp-powers {
   display: flex;
   gap: 0.35rem;
@@ -405,6 +414,31 @@
 
 .canopy-hud .cp-course[hidden] {
   display: none;
+}
+
+.canopy-hud .cp-quest {
+  position: absolute;
+  top: 4.4rem;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: min(34rem, 42vw);
+  padding: 0.38rem 1rem;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-family: 'Nunito Variable', sans-serif;
+  font-size: 0.78rem;
+  font-weight: 750;
+  letter-spacing: 0.04em;
+  color: oklch(39% 0.11 145);
+  background: oklch(98.5% 0.012 120 / 0.9);
+  border: 2px solid oklch(58% 0.11 145 / 0.42);
+  border-radius: 999px;
+  box-shadow: 0 3px 0 oklch(58% 0.09 140 / 0.18);
+}
+
+.canopy-hud .cp-course:not([hidden]) + .cp-quest {
+  top: 7.25rem;
 }
 
 /* help line + intro overlay */
@@ -700,6 +734,14 @@
   .canopy-hud .cp-meta {
     font-size: 0.82rem;
     padding: 0.4rem 0.6rem;
+  }
+  .canopy-hud .cp-quest {
+    top: 11rem;
+    max-width: calc(100vw - 2rem);
+  }
+  .canopy-hud .cp-corner button[data-cp-fx],
+  .canopy-hud .cp-corner button[data-cp-mute] {
+    display: none;
   }
 }
 

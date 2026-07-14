@@ -12,7 +12,7 @@ Strip any LLM application to its load-bearing properties and you get a list: eve
 
 Read that list again as a requirements document. It's not asking for a framework. It's asking for typed failures, declarative retries, schema-driven decoding, swappable dependencies, bounded concurrency, and real cancellation — which is to say, it's asking for an effect system. The thesis of this post: **AI didn't create new engineering problems; it took the problems effect systems were built for and made them the whole application.**
 
-I'll make the case property by property. Sketches are generic; where a claim needs a production receipt, it points at [efferent](https://github.com/xandreeddev/efferent), the coding agent I build in the open on exactly this stack.
+I'll make the case property by property. Sketches are generic; where a claim needs a production receipt, it points at [efferent](https://github.com/xandreeddev/efferent), the family of purpose-built agents I build in the open on exactly this stack.
 
 ## Failure is the common case, so it has to be typed
 
@@ -104,7 +104,7 @@ That's the whole argument in seven lines: nothing in it is a framework feature b
 
 ## And the agent era doubles it
 
-One more property, specific to this moment: most new code is now written with coding agents in the loop, and the same machinery that makes Effect good to *run* AI makes it good to be *written by* AI. Typed error channels mean a generated function can't silently swallow failures; the `R` channel makes a generated change's new dependencies visible in its signature; greppable, compiler-enforced rules survive a contributor that never reads the style guide. An agent iterating against `tsc` converges on coherent programs before a human reviews them. [efferent](https://github.com/xandreeddev/efferent) is the existence proof I can offer — an agent built *on* Effect, largely *by* agents, where the architecture's rules held because the compiler enforced them.
+One more property, specific to this moment: most new code is now written with coding agents in the loop, and the same machinery that makes Effect good to *run* AI makes it good to be *written by* AI. Typed error channels mean a generated function can't silently swallow failures; the `R` channel makes a generated change's new dependencies visible in its signature; greppable, compiler-enforced rules survive a contributor that never reads the style guide. An agent iterating against `tsc` converges on coherent programs before a human reviews them. [efferent](https://github.com/xandreeddev/efferent) is the existence proof I can offer — an agent system built *on* Effect, largely *by* agents, where the architecture's rules held because the compiler enforced them.
 
 ## Where the argument doesn't apply
 

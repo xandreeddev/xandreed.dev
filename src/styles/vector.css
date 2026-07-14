@@ -152,6 +152,24 @@
   text-shadow: 0 0 8px oklch(87% 0.21 155 / 0.4);
 }
 
+.vector-hud .vh-objective {
+  position: absolute;
+  top: 4.15rem;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: min(42rem, 52vw);
+  padding: 0.22rem 0.75rem;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 1.02rem;
+  letter-spacing: 0.07em;
+  color: oklch(82% 0.13 75);
+  background: oklch(8% 0.016 165 / 0.7);
+  border-inline: 1px solid oklch(82% 0.13 75 / 0.35);
+  text-shadow: 0 0 8px oklch(82% 0.13 75 / 0.3);
+}
+
 .vector-hud .vh-help {
   position: absolute;
   bottom: 1rem;
@@ -327,7 +345,7 @@
 
 .vector-hud .vh-boss {
   position: absolute;
-  top: 4.4rem;
+  top: 6.45rem;
   left: 50%;
   transform: translateX(-50%);
   width: min(430px, 64vw);
@@ -798,6 +816,11 @@
 }
 
 @media (max-width: 640px) {
+  .vector-hud .vh-objective {
+    top: 4rem;
+    max-width: calc(100vw - 2rem);
+    font-size: 0.9rem;
+  }
   .vector-hud .vh-top {
     display: none;
   }

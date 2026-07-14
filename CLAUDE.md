@@ -35,9 +35,11 @@ in dev. When touching the vector world or touch controls, test with real pointer
 | `src/utils/posts.ts` | `getPosts()`/`getDrafts()`/`getAllPosts()`, `isoDate`, `readingTime`, series helpers (`seriesPosts`/`allSeries`/`toSeriesParts`/`seriesSlug`/`assertSeriesIntegrity`) |
 | `src/content.config.ts` | `posts` collection schema (incl. optional `series: { name, order }`) |
 | `src/styles/` | `global.css` = token contract + default style (phosphor); one file per other style |
-| `src/scripts/vector-world.js` | The flyable star system (~2.5k lines), lazy-loaded only for `vector` |
-| `src/scripts/sodium-world.js` | The night-drive game (~1.5k lines), lazy-loaded only for `sodium` |
-| `src/scripts/canopy-world.js` | The forest action-RPG (~2.8k lines), lazy-loaded only for `canopy` |
+| `src/scripts/vector-world.js` | The flyable star system (~3.8k lines), lazy-loaded only for `vector` |
+| `src/scripts/sodium-world.js` | The night-drive game (~2.8k lines), lazy-loaded only for `sodium` |
+| `src/scripts/canopy-world.js` | The forest action-RPG (~4k lines), lazy-loaded only for `canopy` |
+| `src/scripts/game-core.js` | Shared deterministic helpers, DOM post reader, and cross-world expedition record |
+| `src/styles/game-ui.css` | Shared expedition-log layout, recolored by each game style |
 | `public/models/canopy/` | Meshy-generated rigged GLBs for canopy (hero/gremlin/ogre/axe + animation clips) |
 | `tools/optimize-glb.mjs` | GLB pipeline: strip animation files to skeleton+clip, inspect rigs |
 | `.github/workflows/deploy.yml` | Build with Bun (frozen lockfile) → upload-pages-artifact → deploy-pages |
@@ -129,6 +131,9 @@ Rules that keep it healthy:
   persist in localStorage; the full ship state + session score round-trip article
   visits and style flips via sessionStorage (`vector-ship`, saved on pagehide and
   unmount).
+- The center objective line owns onboarding and next-action clarity. Planet
+  nameplates are local signals: only the nearest / nearby labels render, with
+  distance-capped scale. Do not restore the all-system wall of headlines.
 - The three portals at the system edge are three FIXED game modes (`MODES`,
   keyed by portal index, each with its own color identity): THE GAUNTLET
   (green rail-dodger — rocks, walls, sentries — ending in the warden arena),
@@ -166,13 +171,16 @@ Rules that keep it healthy:
 - Drive-to-discover: billboards along the ring road render a scrambled "?" face
   until the car gets within range; discovery persists (`sodium-found`), and reading
   an article counts too. Car state round-trips via sessionStorage (`sodium-car`).
+- The route compass points to the nearest undiscovered exit. Discovery tiers
+  install progressively stronger road tunes; the first discovery unlocks
+  fuel-limited overdrive (`shift` / touch boost), with visible twin exhaust
+  blooms. Keep tuning derived from `foundCount` so old saves backfill cleanly.
 - Toy-world look (bruno-simon-style night): checker-tile ground texture, flat-shaded
   merged-blob tree canopies (`mergeGeometries`), ~700 instanced grass tufts — when
   filling an InstancedMesh, never skip a slot: an unset instance renders at the
   origin (mid-lake). All textures stay canvas-procedural.
 - Physics is cannon-es (~165 KB, in the lazy sodium chunk): the car is a
   `RaycastVehicle` (AWD, per-wheel force under the traction cap or it all
-  vaporizes as wheelspin; handbrake = rear `frictionSlip` drop), knockables
   (pins, cones, the XANDREED letters) are real rigid bodies that sleep when
   settled, ramps and `colliders` are static boxes/cylinders. Hard-earned
   cannon rules: the GROUND IS A BIG BOX, never `CANNON.Plane` (its ray path
@@ -237,6 +245,9 @@ action-adventure (TERA-berserker kit on a platformer base):
   trail spiral (slug-hashed; any post count works) — closed until read, then
   open with a glow beam. Coins (`canopy-coins`) and boss stars
   (`canopy-stars`) persist; player position round-trips via sessionStorage.
+- Coins are permanent renown, not spendable currency: thresholds 0/12/35/75
+  derive the forest rank and its health/damage/rage/speed tune. The quest chip
+  surfaces the next sealed chest, talent, boss, or completion goal.
 - The hub is a rolling heightfield: `terrainH(x, z)` is the single ground
   truth — the displaced meadow disc, `findGround()`, every placement, the
   gremlins' feet and the camera floor all read it. Gameplay spots (spawn,
@@ -269,6 +280,8 @@ action-adventure (TERA-berserker kit on a platformer base):
   jumps don't pump the horizon; terrain occlusion marches the boom —
   pull-in is same-frame, pull-out eased. Hero turn is shortest-arc
   (a plain lerp pirouettes through ±π on 180° reversals).
+- Camera occlusion tests both the terrain heightfield and `treeCols` cylinders.
+  Tree pull-in is same-frame and pull-out is eased, matching the terrain rule.
 - The axe grip wrap rotation was SOLVED analytically against the idle pose
   (map axe-local +Y to character-space `(0.45, 0.78, -0.45)` via the hand
   bone's world quaternion), not hand-tuned — re-derive through the `__cw`
@@ -276,6 +289,10 @@ action-adventure (TERA-berserker kit on a platformer base):
 - All three worlds have a stuck-escape: `R` + a `⟲ reset` corner chip
   (canopy → respawn, sodium → `resetToRoad`, vector → `resetShip`, which
   bails a live run via `endRun(false)`). Keep them when reworking HUDs.
+- All three worlds mount the shared expedition field log (`game-core.js`): five
+  feats per world, 15 total, with cross-world ranks. World saves remain
+  independent; the log only records durable achievements and pauses the active
+  simulation while open.
 - Anything transparent draped over terrain (the trail/contact-shadow
   overlay, chest glow beams) carries `userData.gtaoSkip` — the GTAO patch
   parks those alongside sprites, or the AO composite paints everything

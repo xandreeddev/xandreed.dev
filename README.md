@@ -70,6 +70,10 @@ in `global.css` (colors, fonts, radii, border weights) plus its own signature
 moves under `[data-style="…"]`. The base renders complete with JS disabled, and
 the browser only downloads the fonts the active style uses.
 
+The three games form one expedition. Each keeps its own save and progression
+model, while a shared field log records five feats per world and raises one
+cross-world rank across all 15. Opening the log pauses the active simulation.
+
 ## canopy: the deep forest
 
 Pick **canopy** and the homepage becomes a sunny action-adventure: a dense
@@ -93,6 +97,10 @@ cyclone skill at 3, the ground-slam ultimate at 6, berserk at 10).
   forest-clearing arenas where an ogre (Mossback, Old Knucklebark, the
   Hollow King) guards a star — taunt intro, swing combos, dodge-the-ring
   ground slams, an enrage at half health.
+- Coins build permanent forest renown through four ranks, improving health,
+  damage, rage generation and movement. A live quest chip points toward the
+  next chest, talent or boss, and the camera pulls in around tree trunks as
+  well as hills so foliage never hides the fight.
 - The hero, gremlin, ogre and the axe are Meshy-generated rigged GLBs
   (~4 MB all-in, meshopt + webp), cel-shaded in-engine to match the toy
   look; everything else stays procedural, and only canopy pays for the
@@ -118,6 +126,9 @@ them oldest → newest.
   the afterburner; the ai branch installs autonomous modules — a sentry turret,
   plasma-burn rounds, a missile autoloader — and support nodes that overclock
   them. Every hit shows its number; every enemy carries its health bar.
+- **Navigate** — a mission line always names the next useful action, while
+  planet headlines resolve only when they are local signals. The system stays
+  readable instead of opening every nameplate across the sky at once.
 - **Three portals, three games** — each gate at the system edge is its own
   mode with its own colors: THE GAUNTLET (a green tunnel of rocks, walls and
   sentries ending at the warden), TIME TRIAL (an amber rail-race where gates
@@ -157,6 +168,10 @@ discovered`, persisted.
   with it. Pins, cones and the letters are rigid bodies that genuinely
   tumble. `W` gas, `S` brake/reverse, `A/D` steer. Touch: stick steers, gas
   latches, brake/drift hold — Apple Pencil steers too.
+- The roadbook is an upgrade path: the first discovery unlocks fuel-limited
+  overdrive (`shift`), later tiers install more torque, speed and off-road
+  composure, and twin blue exhaust blooms make boost visible in-world. A route
+  compass always points to the nearest undiscovered exit.
 - Engine and tyre-skid audio synthesized in WebAudio — zero assets, `M` mutes.
 - Drive into the lake and you get fished out. The car position survives
   article round-trips. Same lazy-chunk rule: only sodium pays for it.
