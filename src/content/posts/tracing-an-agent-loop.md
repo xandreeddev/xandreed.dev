@@ -1,175 +1,132 @@
 ---
 title: 'Name spans for humans, query them by attribute'
-description: 'Efferent keeps the span tree small, puts trajectory vitals on the run, gives streams and settled calls identical telemetry, and stamps the resolved model into durable history.'
-pubDate: 2026-07-12
+description: 'Inside Efferent v0.26.0''s trace tree: session.turn, LanguageModel.streamText without double-counting, settled ledger cost on call spans, and why the journal outlives telemetry.'
+pubDate: 2026-12-05
 tags: [agents, effect, observability]
 series:
   name: 'Observing an agent'
   order: 2
 ---
 
-An agent can finish successfully and still have had a terrible run.
+An agent can finish with a clean final answer and still have had a terrible turn.
 
-Twenty-five turns, five failed tools, three malformed-response corrections, and a last-minute answer may all collapse into the same green “completed” state as a clean three-turn implementation. If the trace records only duration and status, the trajectory disappears exactly when you need to compare the two.
+Eight retries under an `ExecutionPlan`, twelve dropped malformed SSE chunks from an upstream proxy, 14,000 hidden reasoning tokens burning output budget, and three failed tool calls that the model recovered from all collapse into the same green `Completed` reply as a crisp two-step turn. If your traces only record wall-clock duration and HTTP 200, the actual trajectory disappears the moment you need to debug why Tuesday cost four times Monday.
 
-Efferent's current tracing design stays deliberately small — run, engine loop, turns, provider calls — and makes those spans carry enough evidence to distinguish a healthy success from an expensive rescue.
+In [efferent](https://github.com/xandreeddev/efferent) `v0.26.0` (ADRs 0030 and 0051), a host gets a complete, OpenTelemetry `gen_ai.*`-aligned trace tree without writing a single span by hand — while keeping prompt text private by default and refusing to let an exporter become the sole owner of audit history.
 
-## The tree is smaller than the program
+## The span tree a host gets for free
 
-One persisted user turn creates this shape:
+Run one multi-step turn through `Sessions.turn`, `memory.context`, `modelAnswer`, and `callTool`, and this is the exact waterfall emitted:
 
 ```text
-agent.run
-└─ engine.run
-   ├─ engine.turn
-   │  └─ providers.generate
-   ├─ engine.turn
-   │  └─ providers.generate
-   └─ …
+session.turn                       efferent.session.id, gen_ai.conversation.id, efferent.turn, efferent.outcome
+├── session.begin
+├── flat_memory.context            (or summary_memory.context)
+├── POST                           Effect HttpClient transport span
+├── LanguageModel.streamText       Effect AI's client span: gen_ai.*, efferent.model.cost, efferent.cost.basis
+├── tool.call                      gen_ai.operation.name=execute_tool, gen_ai.tool.name, efferent.outcome
+│   └── disk_files.read            (the tool's own port spans)
+└── session.end
 ```
 
-There is no span for every helper function and currently no child span for every tool handler. The loop already emits structured tool events and counters; turning every `read_file` into a span would deepen the tree without answering a new operational question. The one other child is `engine.compact`, wrapped around within-run compaction on the turns where it fires.
+Three structural choices keep this tree legible in Langfuse, Jaeger, or Honeycomb:
 
-The names are short because the waterfall already supplies hierarchy. Dynamic facts belong in attributes, not in strings a query has to parse.
+1. **The kernel never doubles Effect AI's model span.** `effect/ai`'s `LanguageModel.streamText` (and `generateText`) already opens `LanguageModel.<method>` in the stream's scope so the span stays open until the last chunk finishes, errors, or is interrupted. `modelAnswer` deliberately opens **no span of its own**: wrapping a second span around the same model call causes GenAI observability backends that sum `gen_ai.usage.*` across spans to double-count every token.
+2. **Retries are span events, not nested wrapper noise.** When `planned(plan)` retries a transient 503 or falls back to a second provider `Layer`, each attempt runs its own `LanguageModel.streamText` span, and `planned` records a `model.attempt` span event (`efferent.attempt`, `efferent.plan.step`, `efferent.outcome`) directly on `session.turn` beside them.
+3. **Background fibers start root traces.** By default in Effect, a forked fiber inherits the span active where it was forked. For an `inbox` worker spawned during turn 1's `inbox.enqueue`, or an async background task started inside step 3's `tool.call`, inheriting that parent span would pin every future turn under a span that closed twenty minutes ago. Both fork with no parent span (`ownTrace`), so every queued turn and background task turn starts as a clean root `session.turn`.
 
-## Identity belongs at the outer run
+## What lands on a model call span in `v0.26.0`
 
-`runAgent` owns the durable conversation id and the user's prompt, so it opens the outer span:
+Before a request leaves the process, both `anthropicModel` and `openAiCompatibleModel` stamp the request contract onto Effect AI's span: `gen_ai.provider.name` (`anthropic`, `openai`, `gcp.gemini`, or your gateway's name), `gen_ai.operation.name` (`chat`), `gen_ai.request.model`, and `gen_ai.request.max_tokens`.
 
-```ts title="packages/engine/src/loop/runAgent.ts"
-Effect.withSpan("agent.run", {
+The harder engineering problem is what lands on that span *as the stream closes* — especially when streams cut mid-flight, emit hidden reasoning tokens, or settle asynchronous spend holds. In `v0.26.0` (ADR 0051), three pieces of ground truth are stamped onto `LanguageModel.streamText` (and `openai_compatible_embedder.embed`) before the span ends:
+
+### 1. Usage, cache shares, and reasoning tokens
+
+When the `finish` part arrives on `openAiCompatibleModel`, `annotated` records total input/output tokens alongside cache reads, cache writes, and reasoning output tokens (`completion_tokens_details.reasoning_tokens`):
+
+```ts title="packages/sdk/src/node/model-openai-compatible/openai-compatible.adapter.ts"
+if (part.type === "finish") {
+  Telemetry.addGenAIAnnotations(span, {
+    response: { finishReasons: [part.reason] },
+    usage: { inputTokens: part.usage.inputTokens.total, outputTokens: part.usage.outputTokens.total },
+  })
+  if (part.usage.inputTokens.cacheRead !== undefined)
+    span.attribute("gen_ai.usage.cache_read.input_tokens", part.usage.inputTokens.cacheRead)
+  if (part.usage.inputTokens.cacheWrite !== undefined)
+    span.attribute("gen_ai.usage.cache_write.input_tokens", part.usage.inputTokens.cacheWrite)
+  if (part.usage.outputTokens.reasoning !== undefined)
+    span.attribute("gen_ai.usage.reasoning.output_tokens", part.usage.outputTokens.reasoning) // [!code highlight]
+}
+```
+
+Seeing `gen_ai.usage.reasoning.output_tokens: 3910` next to `gen_ai.request.max_tokens: 4096` explains an otherwise mysterious truncated tool call in one glance: the reasoning trace ate the output cap before the JSON arguments finished.
+
+### 2. Ledger-settled cost and its basis (`efferent.model.cost`)
+
+Most tracing backends try to guess call cost from a static model-name regex table — which fails the moment you route through a custom gateway, negotiate enterprise rates, or get cut off mid-stream after tokens were generated.
+
+In Efferent, `ModelSpend` is the single source of cost truth. Because `holdIn` reserves the call's worst-case cost in the stream's inner scope and runs its finalizer *before* Effect AI's outer `makeSpanScoped` closes `LanguageModel.streamText`, the settlement hook writes the exact settled amount and its basis onto the still-open call span:
+
+```ts title="packages/sdk/src/node/model-spend/charge.adapter.ts"
+/** What a settled call writes onto its own span (`efferent.model.cost` and `efferent.cost.basis`, ADR 0051). */
+export const annotateCost = (span: Tracer.Span) => (metred: MetredCost): Effect.Effect<void> =>
+  Effect.sync(() => {
+    span.attribute(COST_ATTRIBUTE, metred.cost)         // "efferent.model.cost" // [!code highlight]
+    span.attribute(COST_BASIS_ATTRIBUTE, metred.basis)  // "billed" | "usage" | "held" // [!code highlight]
+  })
+```
+
+`efferent.cost.basis` distinguishes three realities that dashboards otherwise conflate:
+- `"billed"`: an explicit dollar figure reported by the upstream gateway on the wire.
+- `"usage"`: reported token counts (fresh input, `cacheRead`, `cacheWrite`, output) multiplied by the host's configured `ModelPrice`.
+- `"held"`: the HTTP request left the machine (`Reach = "Sent"`), and then the connection dropped or timed out before usage arrived — so the ledger conservatively settled the worst-case reservation.
+
+`openAiCompatibleEmbedder` does the exact same accounting across chunked 32-passage batches, summing settled batch costs onto `openai_compatible_embedder.embed` (marking the basis `"held"` if any batch settled at its hold).
+
+### 3. Counting dropped SSE noise without hiding it
+
+Real-world OpenAI-compatible proxies occasionally emit keep-alive `data:` frames that aren't valid completion chunks or tool deltas missing an `index`. Failing the whole turn on a proxy's stray frame breaks working endpoints; silently `continue`-ing hides protocol rot. `openAiCompatibleModel` initializes `efferent.model.chunks_dropped` (`CHUNKS_DROPPED`) to `0` on every streamed span and increments it whenever an unreadable `data:` frame is skipped — recording the count without leaking any content text.
+
+## `tool.call` and hallucinated tool names under `content: false`
+
+When the model asks for a tool, `callTool` runs it under `tool.call`:
+
+```ts title="packages/sdk/src/contracts/turn/tool-call.entity.functions.ts"
+Effect.withSpan("tool.call", {
   attributes: {
-    "agent.kind": "run",
-    "agent.conversation_id": String(conversationId), // [!code highlight]
-    "agent.prompt": traceContent ? prompt.slice(0, 500) : "[redacted]",
-    "agent.prompt_chars": prompt.length,
+    "gen_ai.operation.name": "execute_tool",
+    "gen_ai.tool.name": known ? call.name : UNKNOWN, // [!code highlight]
+    "gen_ai.tool.call.id": call.id.slice(0, NAME_SHOWN),
+    ...(known ? {} : { [ASKED_ATTRIBUTE]: call.name.slice(0, NAME_SHOWN) }),
   },
 })
 ```
 
-The name is for a human scanning the waterfall. `agent.kind` and `agent.conversation_id` are the machine contract: low-cardinality discriminator plus join key. A dashboard can group all runs without matching `agent.run`, and an incident can jump from a conversation row to its trace without relying on timestamps.
+Look closely at `known ? call.name : UNKNOWN`. Known tool names (`readFile`, `loadSkill`) are your application's code, safe to export and safe to aggregate in `efferent.tool.calls`. An *unknown* tool name was written by the model — which means under prompt injection it could contain sensitive user text from the conversation! So `callTool` sets `gen_ai.tool.name` (and the metric tag) to `"unknown"`, isolating the raw string in `efferent.tool.asked`, which `otlpTelemetry` strips automatically whenever `content: false` (the default).
 
-Prompt content is redacted by default. Length stays visible because “this run began with a 40k-character prompt” is operationally useful even when the text is too sensitive to export. Opt-in capture clips at 500 characters; tracing should help debug the agent, not become a second conversation database.
+## Traces are not the durable audit trail
 
-## The run span carries trajectory vitals
+Telemetry gets sampled, TTL-expired after 14 days, or dropped during a collector outage. Your application database must still know which model answered turn 7 and how many tokens it consumed.
 
-At the end of `runLoop`, the state already knows how the trajectory ended and what happened along the way. Efferent annotates the still-open `engine.run` span once:
+That is why `modelAnswer` folds `response-metadata` and `finish` parts directly from the stream and records `{ toolCalls, usage, model }` onto `conversation.assistant.message` inside the append-only journal:
 
-```ts title="packages/engine/src/loop/loop.ts"
-yield* Effect.annotateCurrentSpan({
-  "engine.outcome": outcome,
-  "engine.reason": reason,
-  "engine.turns": final.turnIndex,
-  "engine.usage.total_tokens": final.usage.totalTokens,
-  "engine.tool_calls": final.toolCalls,
-  "engine.tool_calls.failed": final.toolFailures,
-  "engine.corrections": final.corrections,
-  error: outcome !== "ok",
-})
-```
-
-This is more useful than one span per counter increment. A trace list can immediately filter for completed runs with corrections, unusually high tool-failure ratios, or step-cap exits. The waterfall remains readable; the terminal span acts as the run's compact receipt.
-
-`outcome` and `reason` are separate on purpose. `partial` is the broad machine state; `step-cap` and `degenerate-loop` explain how it became partial. Conflating those would make two different fixes — increase a limit versus investigate repeated no-progress calls — look identical.
-
-## Turn spans own model-call latency
-
-Each loop iteration wraps the streaming or settled model path in `engine.turn`, tagged by index:
-
-```ts title="packages/engine/src/loop/loop.ts"
-const outcome = yield* modelCall.pipe(
-  Effect.withSpan("engine.turn", {
-    attributes: { "engine.turn": state.turnIndex },
-  }),
-)
-```
-
-The provider router opens `providers.generate` underneath. That split lets the trace answer two different questions:
-
-- Was the turn slow because the provider was slow?
-- Or did work around the call — stream folding, corrective handling, persistence — dominate?
-
-Most turns will show nearly identical durations. The cases where they do not are why both spans exist.
-
-## The provider span records the resolved reality
-
-Model settings and credentials are resolved per call, so the configured model at session start is not sufficient evidence. `providers.generate` carries the exact `provider:modelId` used by that call plus finish reason, input/output usage, response size, tool names, and optionally clipped reasoning.
-
-For the settled path:
-
-```ts title="packages/providers/src/llm/router.ts"
-Effect.annotateCurrentSpan({
-  "llm.finish_reason": String(response.finishReason),
-  "llm.usage.input_tokens": response.usage.inputTokens ?? 0,
-  "llm.usage.output_tokens": response.usage.outputTokens ?? 0,
-  "llm.response_chars": response.text.length,
-  "llm.tool_calls": toolNames.join(","),
-  "llm.reasoning": tracedContent(response.reasoningText ?? ""),
-  "llm.fallback": isFallback,
-})
-```
-
-Free-text reasoning is `[redacted]` unless `EFFERENT_TRACE_CONTENT=1`, and even then clips at 500 characters. Token counts and tool names are useful by default; model content requires an explicit privacy decision.
-
-## Streaming and settled calls must tell the same story
-
-Streaming produces no final response object to inspect. Telemetry has to accumulate while parts flow: text characters, reasoning fragments, and tool names in a `Ref`. When the finish part arrives, it writes the same attributes and counters as the settled path.
-
-```ts title="packages/providers/src/llm/router.ts"
-if (part.type !== "finish") {
-  return Ref.update(stats, (current) => accumulateStats(current, part))
-}
-
-return Ref.get(stats).pipe(
-  Effect.flatMap((current) =>
-    Effect.annotateCurrentSpan({
-      "llm.finish_reason": String(part.reason),
-      "llm.usage.input_tokens": part.usage?.inputTokens ?? 0,
-      "llm.usage.output_tokens": part.usage?.outputTokens ?? 0,
-      "llm.response_chars": current.textChars,
-      "llm.tool_calls": current.toolNames.join(","),
+```ts title="packages/sdk/src/contracts/turn/model-answer.entity.functions.ts"
+Effect.tap((answer) =>
+  session.append(
+    assistantMessage(answer.text, {
+      toolCalls: answer.toolCalls,
+      ...Option.match(answer.usage, { onNone: () => ({}), onSome: (usage) => ({ usage }) }),
+      ...Option.match(answer.model, { onNone: () => ({}), onSome: (model) => ({ model }) }), // [!code highlight]
     }),
   ),
 )
 ```
 
-The parity is a correctness property. Switching `streaming: true` should alter presentation latency, not the numbers in Grafana. Efferent's router tests compare the two paths because duplicated instrumentation drifts unless equality is treated as a contract.
+Whether `otlpTelemetry` is streaming to Langfuse or completely absent in an offline browser session, `turnsOf(journal)` reconstructs the exact model ID, tool calls, and token usage from durable storage. Never make an OTLP collector the only keeper of a fact your product itself needs.
 
-Duration has to follow stream terminal state too. `onDone` increments one successful request and records elapsed time; `tapErrorCause` does the same for error. Retries underneath count as one routed call because the metric measures what the caller experienced, not how many transport attempts the adapter made.
+## What it costs
 
-## Trace data is not the durable audit trail
-
-Telemetry may be absent, sampled, expired, or pointed at the wrong endpoint. The conversation database must still answer which model authored each message.
-
-So the router stamps the resolved model into the finish part's metadata before the message is persisted. There is a sharp JavaScript trap here: `GenerateTextResponse` exposes fields such as `usage` and `finishReason` through prototype getters. Spreading it into `{ ...response }` strips those getters and once caused the loop to read every tool turn as finished.
-
-The router rebuilds the real class instead:
-
-```ts title="packages/providers/src/llm/router.ts"
-export const stampResponse = (response, label) =>
-  new LanguageModel.GenerateTextResponse(
-    response.content.map((part) => stampModel(part, label)), // [!code highlight]
-  )
-```
-
-This is a useful boundary: spans make a run queryable; stamped messages make it auditable after telemetry is gone. Do not make an exporter the only keeper of a fact the product itself needs.
-
-## Metrics are the aggregate view
-
-The provider seam records request count, input/output tokens, and duration tagged by resolved model and outcome. The engine records runs by outcome/reason, tool calls by name/success, and corrections by kind.
-
-Tags stay bounded. Model ids come from configuration; outcomes and correction kinds are closed sets. Conversation ids belong on spans, not metrics — putting one on a counter would create a time series per conversation and turn a useful join key into a cardinality bomb.
-
-That span/metric split is the operational version of the title:
-
-- names make one trace pleasant to read;
-- span attributes make individual runs queryable;
-- low-cardinality metric tags make populations aggregatable.
-
-## What the trace admits it cannot tell you
-
-There are no per-tool spans today, so a slow shell command is visible through loop events and logs rather than its own waterfall child. Content capture is too clipped to reconstruct a conversation. Silent OTLP export failure means a typoed endpoint looks like no traffic. And the attribute vocabulary is an API: renaming `engine.corrections` breaks dashboards just as surely as renaming a JSON field breaks clients.
-
-Those limits keep the design honest. The trace is not a transcript and not a second application database. It is a causal performance record with a compact trajectory receipt.
-
-The result is enough to answer the expensive questions quickly: which model actually served the turn, where time accumulated, whether the run was partial, whether a “success” needed repeated correction, and how much context it consumed. A readable name gets you into the trace. Stable attributes tell you whether the run was any good.
+- **Sibling HTTP transport spans.** Effect AI passes `LanguageModel.streamText`'s span to providers on `ProviderOptions.span` rather than setting it as the fiber's `ParentSpan` around the stream pull. As a result, Effect's low-level `HttpClient` `POST` span appears as a *sibling* under `session.turn` rather than a child under `LanguageModel.streamText` (unless filtered out via `OtlpSpanPolicy.keep`). Keeping both providers consistent beat re-parenting hacks in one adapter.
+- **Attribute names are a public contract.** Once `@xandreed/sdk` froze `efferent.session.id`, `efferent.model.cost`, and `efferent.cost.basis`, renaming an attribute key breaks downstream alerts and SQL queries as surely as breaking a TypeScript signature.
+- **`content: false` redacts exception prose.** When an unfamiliar upstream 400 hits prod with `content: false`, the span tells you `AiError.InvalidRequestError` and `efferent.outcome: "failed"`, not the provider's raw error paragraph — because providers routinely echo prompt text inside 400 bodies. You turn content on deliberately in a staging repro or read local logs, trading instant error prose in SaaS traces for a hard zero-leak guarantee.

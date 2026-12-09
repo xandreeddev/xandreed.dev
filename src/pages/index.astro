@@ -9,14 +9,18 @@ const years = [...new Set(posts.map((p) => p.data.pubDate.getUTCFullYear()))];
 
 <Base
   title="xandreed — Effect, agents, software factories"
-  description="Xand Reed builds purpose-built agents on Effect.ts, in public. Writing on Effect, agent internals, and software factories. No React."
+  description="Xand Reed builds efferent — an open-source composable agent framework and modal-editor-style kernel on Effect 4, in public. Writing on Effect, agent internals, and software factories. No React."
 >
   <div class="container">
     <section class="intro">
       {/* the page's h1 — styled as the lead paragraph, not a title */}
       <h1 class="lead">
         I'm Xand Reed. I'm building <a href="https://github.com/xandreeddev/efferent">efferent</a> — an
-        open-source family of purpose-built agents — on Effect.ts, in public.
+        open-source composable agent framework and modal-editor-style kernel on Effect 4 (<code
+          >@xandreed/core</code
+        >, <code>@xandreed/sdk</code>, <code>@xandreed/evals</code>), with a{' '}
+        <a href="https://xandreeddev.github.io/efferent/learn/">20-lesson interactive browser workbench</a>{' '}
+        and a <a href="https://xandreeddev.github.io/efferent/review/">sandboxed multi-turn PR reviewer</a>.
       </h1>
       <p class="sub">
         Notes on Effect, agent internals, and software factories. Artifacts first, opinions later. No React.

@@ -4,28 +4,41 @@ import Base from '../layouts/Base.astro';
 
 <Base
   title="About — xandreed"
-  description="Xand Reed builds efferent, an open-source family of purpose-built agents on Effect.ts, in public."
+  description="Xand Reed builds efferent, an open-source composable agent framework and modal-editor-style kernel on Effect 4, in public."
 >
   <div class="container">
     <section class="page prose">
       <h1>About</h1>
       <p>
         I'm <strong>Xand Reed</strong>. I build <a href="https://github.com/xandreeddev/efferent">efferent</a>,
-        an open-source family of purpose-built agents on Effect.ts: a spec-driven coder, a
-        server-graded math tutor, a gated page builder, and a human-approved social drafter.
-        Smith, the coder, runs in an OpenTUI and SolidJS terminal surface and forges changes under
-        a project-owned quality contract.
+        an open-source composable agent framework and modal-editor-style kernel on Effect 4. A small
+        runtime-pure core (<code>@xandreed/core</code> and <code>@xandreed/sdk</code>) runs unchanged across
+        Browser, Node 24, and Bun: sessions, an append-only journal, events, and a spend ledger in core, with
+        every workflow capability composed as a plain Effect <code>Layer</code> and your own program as the
+        loop.
       </p>
       <p>
-        The bet behind both the agent and this blog: <em>AI engineering is still engineering.</em>
-        Capabilities should be services with typed errors, provider choice should be runtime state
-        rather than architecture, and deterministic gates should declare when work is done.
-        Everything here is built in public — posts lead with an implementation detail, a failure,
-        or a diff, not a generic checklist.
+        Around the kernel sit <a href="https://xandreeddev.github.io/efferent/docs/concepts/evals/"><code>@xandreed/evals</code></a>{' '}
+        (statistical evaluation suites, Wilson gates, and human-labeled grader calibrations),{' '}
+        <a href="https://xandreeddev.github.io/efferent/review/"><code>@xandreed/review</code></a>{' '}
+        (a sandboxed multi-turn pull request reviewer),{' '}
+        <a href="https://xandreeddev.github.io/efferent/docs/concepts/foundry/"><code>@xandreed/foundry</code></a>{' '}
+        (zero-baseline compiler and architecture gates), and{' '}
+        <a href="https://xandreeddev.github.io/efferent/learn/"><code>/learn</code></a>, a 20-lesson
+        interactive workbench running the unmodified kernel in the browser.
       </p>
-      <p>And no React. Not on the blog, not in the terminal.</p>
+      <p>
+        The bet behind both the framework and this blog: <em>AI engineering is still engineering.</em>
+        Capabilities should be services with typed errors and runnable conformance kits, provider choice
+        should be a <code>Layer</code> at the edge rather than architecture, and calibrated gates should
+        declare when work is done. Everything here is built in public — posts lead with an implementation
+        detail, a failure, or a diff, not a generic checklist.
+      </p>
+      <p>And no React. Not on the blog, not in the workbench.</p>
       <h2>Elsewhere</h2>
       <ul>
+        <li>Efferent docs — <a href="https://xandreeddev.github.io/efferent/docs/">xandreeddev.github.io/efferent/docs</a></li>
+        <li>Learn workbench — <a href="https://xandreeddev.github.io/efferent/learn/">xandreeddev.github.io/efferent/learn</a></li>
         <li>X — <a href="https://x.com/xandreeddev">@xandreeddev</a></li>
         <li>GitHub — <a href="https://github.com/xandreeddev">xandreeddev</a></li>
         <li>Email — <a href="mailto:xandreed@proton.me">xandreed@proton.me</a></li>

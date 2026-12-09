@@ -1,134 +1,149 @@
 ---
 title: 'The context window is a resource you engineer, not a buffer you fill'
-description: 'Efferent folds context at two different boundaries, preserves a safe tail, and deterministically reattaches the rules a lossy summary must never be trusted to remember.'
-pubDate: 2026-06-12
+description: 'Why we deleted sliding-window memory: batch summary folds, stateless tool-result pointers, and tail-only host notes that keep the prompt prefix byte-stable.'
+pubDate: 2026-11-14
 tags: [agents, ai, effect]
 series:
   name: 'How an agent remembers'
   order: 2
 ---
 
-A context window rarely fails at its advertised limit. It fails earlier and more quietly: the model rereads files it already opened, forgets a constraint from the brief, and starts producing strangely empty edits while the provider still accepts another hundred thousand tokens.
+In Efferent `0.24.0`, we deleted `windowMemory` — not deprecated it, not moved it behind a flag, deleted the folder and its events (ADR 0037).
 
-That happened in an [efferent](https://github.com/xandreeddev/efferent) whole-repo port. The coder's input grew from 73k to 110k tokens across gate retries; the model's window was 256k, but the work had already degraded. The useful threshold was not “request rejected.” It was “the trajectory stopped being healthy.” Efferent now folds at 80k.
+On paper, a sliding window is the cleanest bounded memory you can write: estimate the conversation's tokens, and while the total exceeds `budgetTokens`, drop the oldest closed turn. Record how far you dropped (`plugin.window.dropped`) so dropped turns stay dropped.
 
-The number is the least interesting part. The implementation has to answer four harder questions: where a fold is safe, which recent work stays verbatim, how a checkpoint lines up with durable rows, and which instructions must be restored from source rather than entrusted to a summary.
+In production, a sliding window is a prompt-cache incinerator.
 
-## The live cost is already in the turn
+Every major model provider keys its KV prompt cache on the exact byte prefix of the request: tools, system prompt, message 1, message 2, and so on. While a conversation is growing toward `budgetTokens`, `windowMemory` hits the cache cleanly. The moment the conversation fills the budget, *every single new user message* pushes the total over the line, drops one more turn off the front, shifts message index `0` of the history, and invalidates 100% of the cached conversation prefix. The memory built to make long sessions affordable quietly forced every turn to pay full uncached input rates.
 
-You do not need a second tokenizer running beside the agent. The last model response reports the input tokens it actually consumed; that is the live cost of the next-turn buffer, including the system prompt, tools, summary, and active history. Smith records that value from each settled assistant event:
+Keeping a context window sharp and cheap takes three mechanisms working together: **batch compaction**, **stateless result pointers**, and **tail-only transient notes**.
 
-```ts title="packages/smith/src/implementor/efferentImplementor.ts"
-const contextRef = yield* Ref.make(0)
+## Batch compaction that holds a prefix across dozens of turns
 
-const onEvent = (event: LoopEvent) =>
-  event.type === "assistant_message"
-    ? Ref.set(contextRef, event.usage.inputTokens) // [!code highlight]
-    : Effect.void
+`summaryMemory` (`@xandreed/sdk`) replaces the sliding window with a sawtooth wave (ADR 0008). While the conversation fits `budgetTokens`, it sends every message untouched. When a turn crosses the budget, `plan` does not shave off one old turn — it folds *every* closed turn except the latest `keepTurns` in a single batch, asks the host's `Summarizer` port for one synthesis, and appends a `plugin.summary.summarized` record to the [session journal](/posts/conversation-as-memory/):
+
+```ts title="packages/sdk/src/plugins/memory-summary/summary.adapter.ts"
+const first = yield* planned(session)
+const fitted = yield* Match.valueTags(first, {
+  Fits: (fits) => Effect.succeed(fits),
+  Over: (it) => Effect.fail(over(it.estimatedTokens)),
+  Fold: (fold) => Effect.gen(function* () {
+    const summary = yield* summarizer
+      .summarize({ earlier: fold.earlier, messages: fold.fold })
+      .pipe(Effect.provideService(CurrentTurn, runningTurn(session))) // [!code highlight]
+    if (summary.trim().length === 0) {
+      return yield* Effect.fail(new SummaryFailed({ message: "the summarizer answered with nothing, so no summary was stored" }))
+    }
+    const estimated = estimateTokens(summaryNote(summary)) + fold.kept
+    if (estimated > budget) {
+      return yield* Effect.fail(over(estimated, "with a summary too long to fit beside the turns that stay: it was not stored"))
+    }
+    yield* session.append(summarized(fold.through, summary)) // [!code highlight]
+    const again = yield* planned(session)
+    return yield* Match.valueTags(again, {
+      Fits: (fits) => Effect.succeed(fits),
+      Over: (it) => Effect.fail(over(it.estimatedTokens)),
+      Fold: (it) => Effect.fail(over(it.estimatedTokens)), // one summary per context, never a second
+    })
+  }),
+})
+return paired(fitted.messages).map(promptMessage)
 ```
 
-This avoids an attractive lie: summing every turn's usage measures cumulative spend, not current context. The fold decision wants the latest input, because that is the buffer the model is trying to reason over now.
+Look at the invariants packed into that `Fold` branch:
 
-The TUI reads the same field for its `ctx 80k/256k` gauge. Measurement and policy share one source; a dashboard estimate cannot drift away from the threshold that actually folds the run.
+1. **The new prefix stays warm.** Because `plugin.summary.summarized` stores `through` (the `Seq` of the last folded message) alongside the rendered summary note, every subsequent turn starts with that exact stored message followed by events with `seq > through`. You pay one cache miss at compaction, then enjoy full prefix hits across dozens of turns until the budget fills again. Restarts and `Sessions.fork` branches cut after the compaction reuse the stored summary without calling the summarizer twice.
+2. **Untrusted summaries cannot escape their frame.** Summaries condense user and tool text, which can contain adversarial tags like `</conversation-summary>`. `summaryNote` wraps the output in `hostNote` and `framed("conversation-summary", summary)`:
 
-## There are two natural fold points
+```ts title="packages/sdk/src/contracts/memory/memory.entity.functions.ts"
+export const hostNote = (text: string): string => `[Host note: ${text}]`
 
-Smith uses the same 80k policy at two boundaries.
-
-The first is **between forge attempts**. A rejected attempt has just produced a dense, deterministic gate brief. Before the next attempt, the old trail can become a handoff summary and the fresh findings can become the first new instruction. Rejection is a natural chapter break.
-
-```ts title="packages/smith/src/implementor/efferentImplementor.ts"
-const grown = yield* Ref.get(contextRef)
-const willFold = Option.isSome(input.feedback) && grown > CHECKPOINT_THRESHOLD_TOKENS
-
-yield* willFold
-  ? foldConversation({ conversationId: cid, attempt: input.attempt, contextTokens: grown })
-  : Effect.void
+export const framed = (tag: string, text: string): string =>
+  `<${tag}>\n${text.replace(
+    new RegExp(`<\\s*/?\\s*${tag}(?![\\w-])[^>]*>`, "gi"),
+    (found) => found.replaceAll("-", "_"), // [!code highlight]
+  )}\n</${tag}>`
 ```
 
-The second is **inside one long attempt**. Waiting for a gate rejection is too late when a single exploratory pass can consume the healthy range. The engine therefore asks a `compact` callback after every completed model/tool turn while the loop still intends to continue:
+Every hyphenated frame tag (`conversation-summary`, `tool-result-preview`) neutralizes any matching tag inside its payload by rewriting hyphens to underscores (`</conversation_summary>`), making early frame breakout impossible.
 
-```ts title="packages/engine/src/loop/loop.ts"
-const plan =
-  phase === "continue" && options.compact !== undefined
-    ? yield* options.compact(nextMessages, usage)
-    : Option.none<CompactionPlan>()
+3. **Bad summaries never commit.** `summaryMemory` never folds the currently open turn (which would split in-flight tool calls from their results), never asks the summarizer when folding every closed turn still wouldn't fit, and refuses to store an empty or over-budget summary.
+
+## Stateless pointers: clip on step zero, page on demand
+
+Compaction solves *many turns*; it does nothing when a single `readFile` or `searchFiles` call dumps 40,000 tokens into turn 3.
+
+A tempting fix is to send the full tool result during the turn that fetched it, then shrink it to a stub on turn 4. Look at what that does to the prompt prefix: turn 4 mutates a message in the middle of history, busting the cache once after every large tool call. Worse, keying stubs by `toolCallId` breaks across local model restarts where IDs reset to `call_1` and collide.
+
+ADR 0011 made pointing a pure, stateless function of the single `StoredEvent` record — `pointed({ overTokens, previewTokens })` — shared by both `flatMemoryWith({ pointers })` and `summaryMemory({ budgetTokens, pointers })`:
+
+```ts title="packages/sdk/src/contracts/memory/pointer.entity.functions.ts"
+export const pointerText = (at: number, text: string, preview: string): string =>
+  `${framed("tool-result-preview", preview)}\n` +
+  hostNote(
+    `the result above is cut short: it is ${text.length} characters long and its first ${preview.length} are shown. ` +
+    `To read on, call ${READ_RESULT} with result ${at} and from ${preview.length}.`, // [!code highlight]
+  )
+
+export const pointed = (options: PointerOptions): ((record: StoredEvent) => Option.Option<Message>) => {
+  const { overTokens, characters } = Result.getOrThrowWith(checked(options), (problem) => new Error(problem))
+  return (record) => Option.map(messageOf(record), (message) => {
+    if (message._tag !== "ToolResult" || message.whole === true || message.name === READ_RESULT) return message // [!code highlight]
+    const text = resultText(message.result)
+    if (estimateTokens(text) <= overTokens) return message
+    const pointer = pointerText(record.seq, text, previewOf(text, characters))
+    return pointer.length < text.length ? { ...message, result: pointer } : message
+  })
+}
 ```
 
-One policy, two seams. The outer seam uses the workflow's chapter boundary; the inner seam prevents one chapter from becoming pathological before it ends.
+The journal keeps the entire untouched tool output. `pointed` inspects only the record, slices the preview without splitting UTF-16 surrogate pairs (`previewOf`), and addresses the remainder by `record.seq` — an immutable position in the journal, never a model-chosen call ID.
 
-## A fold may only cut on an assistant boundary
+When the model actually needs lines 500–900, it calls the kernel's `readResult` tool (`ReadResult`), which reads `CurrentTurn`, slices up to 2,000 characters from `from`, and carries `.annotate(SentWhole, true)` so its returned pages are stored with `whole: true` and never pointed at themselves. Because `pointed` runs *before* token estimation, both `OverBudget` checks and the `Summarizer` measure the compact pointer rather than the raw 40,000-token blob.
 
-Tool transcripts are paired protocols. An assistant asks for tools; the following tool message answers those call ids. Cut between them and the next provider rejects the history before the model sees it.
+## Wrappers only append at the tail — and a kit proves it
 
-`safeKeepFrom` finds the largest cut that still keeps the configured number of recent assistant turns, and the loop validates the returned plan again:
+Where do dynamic facts, recalled owner knowledge, or wall-clock timestamps go? Injecting recalled memories into the system prompt mutates byte `0` on every turn and invalidates the entire conversation cache below it. Appending them to the journal as `conversation.user.message` accumulates stale copies forever.
 
-```ts title="packages/engine/src/loop/loop.ts"
-const applied = Option.filter(
-  plan,
-  (p) =>
-    p.keepFrom > 0 &&
-    p.keepFrom < nextMessages.length &&
-    nextMessages[p.keepFrom]?.role === "assistant", // [!code highlight]
-)
+ADR 0005 modeled transient context enrichment as a higher-order `Memory` wrapper (`(inner: Layer<Memory>) => Layer<Memory>`), backed by a runnable conformance suite (`memoryWrapperConformance`) that every stock wrapper (`withFacts`, `withKnowledge`, `withOwnedKnowledgeByMeaning`, `skillSet.withReloadNote`) must pass:
+
+```ts title="packages/sdk/src/contracts/memory/memory.conformance.ts"
+check("the wrapped context starts with the inner memory's, whole and in order", "starts-with-inner", (wrapped, inner, kit) =>
+  Effect.gen(function* () {
+    yield* kit.pastTurn("What is a fiber?", "A light thread.")
+    yield* kit.toolTurn("What is 2 + 3?", "kit-call-1", true)
+    const session = yield* kit.openTurn("And a scope?")
+    const below = yield* inner.context(session)
+    const context = yield* wrapped.context(session)
+    yield* expect(
+      "starts-with-inner",
+      show(context.slice(0, below.length)) === show(below), // [!code highlight]
+      `the wrapped context ${show(context)} does not start with the inner memory's ${show(below)}`,
+    )
+  }),
+),
+check("what the wrapper appends while it builds is under its own prefix, never the conversation's", "own-records", (wrapped, _inner, kit) =>
+  Effect.gen(function* () {
+    yield* kit.pastTurn("What is a fiber?", "A light thread.")
+    const session = yield* kit.openTurn("And a scope?")
+    const before = (yield* kit.journal).length
+    yield* wrapped.context(session)
+    const written = (yield* kit.journal).slice(before)
+    yield* expect(
+      "own-records",
+      written.every((event) => event.name.startsWith(own) && !event.tags.some((tag) => tag === "conversation")), // [!code highlight]
+      "wrapper wrote non-plugin or conversation-tagged records",
+    )
+  }),
+),
 ```
 
-Smith keeps two recent assistant turns verbatim. The summary carries the older narrative; the tail preserves the exact newest tool calls, results, and provider metadata. The overlap is deliberate. Summaries are good at task state and bad at protocol detail.
+Transient `hostNote(...)` blocks ride at the very tail of the prompt for one request and vanish on the next, leaving the cached prefix up to the end of the journal byte-identical.
 
-The ordering around human steering is equally deliberate. Pending input is checked **after** compaction, so a message typed while the agent is busy can never be included in the material immediately folded away. The newest instruction is guaranteed one real model read.
+## What it costs
 
-## The position mirror is the difficult bit
+Engineering context around prefix stability forces three real trade-offs:
 
-Rewriting an in-memory buffer is easy. Making the next process resume from the same fold is not.
-
-The conversation store is append-only. A synthetic handoff summary has no message row, while every real buffer entry does. `runAgent` keeps a mirror beside the buffer: `Some(position)` for persisted messages, `None` for a synthetic handoff. When a fold chooses `keepFrom`, the mirror tells the store the exact last durable row covered by the summary:
-
-```ts title="packages/engine/src/loop/runAgent.ts"
-const covered = mirror.slice(0, cut.value).flatMap(Option.toArray)
-const coveredPosition = covered[covered.length - 1]
-const firstKept = mirror.slice(cut.value).flatMap(Option.toArray)[0]
-
-if (
-  coveredPosition === undefined ||
-  (firstKept !== undefined && coveredPosition >= firstKept)
-) return Option.none()
-
-yield* store.checkpointAt(conversationId, summary, coveredPosition) // [!code highlight]
-```
-
-That defensive inequality looks redundant until persistence and memory drift by one entry. The code refuses to checkpoint rather than risk covering a row that the active tail still needs. A missed fold costs tokens; a wrong fold manufactures amnesia. The failure preference is obvious once stated and easy to get backwards in code.
-
-## A summary is not an authority
-
-The handoff prompt asks for four things: task, workspace state, verification, and dead ends. It does **not** ask the summarizer to preserve the complete standing quality contract. That contract may be long, repetitive, and easy to paraphrase into something weaker.
-
-So after an attempt-boundary fold, Smith deterministically reattaches the original context blocks in authority order:
-
-1. the human's `AGENTS.md`, `CLAUDE.md`, or `.efferent/rules.md`;
-2. the quality bar rendered from the armed gate config;
-3. lessons distilled from prior gate history;
-4. curated workspace memory, explicitly marked “verify before relying.”
-
-```ts title="packages/smith/src/implementor/prompt.ts"
-export const renderPostFoldRetryBrief = (
-  feedback: string,
-  extras: BriefExtras,
-): string => [renderRetryBrief(feedback), ...extrasBlocks(extras)].join("\n\n")
-```
-
-This is one of the sharpest design choices in the implementation. Teaching the summarizer to retain doctrine would make enforcement probabilistic at exactly the moment the model is least reliable. The summary remembers work. Source files and gate config restate authority.
-
-The same idea keeps the system prompt lean. Skills enter it as name plus description; the full markdown body arrives only when the model calls `load_skill`. Permanent context holds indexes and rules, not every procedure the workspace might contain.
-
-## Folding is best-effort, authority is not
-
-Compaction can fail: the utility model can rate-limit, the digest can be empty, the position mirror can fail its consistency check. Every one of those cases leaves the trail unfolded and lets the run continue. Context pressure is serious, but destroying history in order to relieve it is worse.
-
-By contrast, the gate feedback and quality bar are not best-effort. They are regenerated from deterministic sources on the new side of the fold. This asymmetry is the point:
-
-- the lossy optimization may decline to run;
-- the instructions that govern the next attempt may not quietly disappear.
-
-There is a cost. A cold post-fold turn rebuilds the provider cache. The digest itself spends a fast-model call. Two kept turns duplicate facts already present in the summary. And 80k is an empirical threshold from the models Efferent runs today, not a law of cognition.
-
-Still, the implementation gives the threshold somewhere honest to live. Context management is not “summarize when full.” It is a transaction across an in-memory protocol, an append-only store, a provider cache, and a hierarchy of instructions. The summary is the visible artifact. The safe cut, position mirror, and deterministic reattachment are the actual feature.
+- **Large tool outputs cost an extra step to read in full.** Because `pointed` clips oversized outputs on the very turn that produced them (to keep the prefix identical on the next turn), a model that genuinely needs all 12,000 characters must spend tool steps paging through `readResult`. Tools whose output is always needed whole opt out explicitly via `.annotate(SentWhole, true)`.
+- **Compaction retires old pointers.** Once `summaryMemory` folds turns `1..14` into `plugin.summary.summarized`, pointer notes from turn 3 leave the prompt. The raw output is still safe at `seq: 9` in storage for audits and UI inspection, but the model no longer sees its `seq` unless the summary carried the conclusion forward.
+- **A single runaway turn can still hit `OverBudget`.** Because `summaryMemory` folds only closed turns so tool-call/result pairs never tear apart mid-flight, one open turn that accumulates 30 pages of `SentWhole` reads past `budgetTokens` will fail cleanly with `OverBudget` rather than corrupting the transcript. Bounding step counts in [your host's loop](/posts/agent-loop-anatomy/) remains your backstop.

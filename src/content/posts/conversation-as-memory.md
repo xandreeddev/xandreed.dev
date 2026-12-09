@@ -1,152 +1,157 @@
 ---
-title: 'The transcript is the memory'
-description: 'The model remembers nothing between calls. The useful engineering is in the log: atomic positions, decoded reads, non-destructive folds, and transactional branches.'
-pubDate: 2026-06-03
+title: 'The journal is the memory: typed records, pure folds, and atomic branches'
+description: 'Models remember nothing between calls. Instead of a mutable message array, Efferent keeps one append-only typed journal per session and derives turns, UI views, skills, and grants as pure folds.'
+pubDate: 2026-11-11
 tags: [agents, ai, effect]
 series:
   name: 'How an agent remembers'
   order: 1
 ---
 
-I closed the laptop mid-task on Tuesday — the agent halfway through a refactor, a constraint I'd handed it an hour earlier ("don't touch the public API") still in force. Wednesday morning I reopened it, typed *keep going*, and it kept going: the same files in mind, the same constraint honored, the thread picked up as if the night hadn't happened.
+Close your laptop halfway through an agent run, reopen it the next morning, type *keep going*, and watch what happens.
 
-That looks like memory. It isn't — not in the model. The model that produced Wednesday's first token had no recollection of Tuesday; it had never seen any of it. What carried the constraint across the night was a list of messages, written to disk, read back, and handed to a brand-new stateless call. The interesting part is what follows once that list becomes infrastructure: positions must be assigned atomically, corrupt rows must not brick valid history, folds must not rewrite the record, and a branch must copy one coherent point in time. The examples come from [efferent](https://github.com/xandreeddev/efferent)'s current `engine` and `providers` packages.
+When an agent seems to remember a constraint from twenty minutes ago, an "Always allow" approval you clicked on turn two, or a table card rendered in your UI, none of that lives inside the model. Every `streamText` call starts from absolute amnesia. Your durable log *is* the agent's entire mind.
 
-## A model call has no memory
+Most agent codebases start with the obvious representation of that log: a mutable `messages: Message[]` array serialized to JSON or a flat `messages` table. Within a month, four bugs arrive together:
 
-Start from the uncomfortable fact the whole design rests on: a model call is **stateless**. You send a request, you get a completion, and the provider keeps *nothing*. The next request starts from absolute zero — no session, no scrollback, no "as we discussed." Whatever isn't inside the bytes you send this turn didn't happen, as far as the model is concerned.
+1. **Non-conversation state leaks into prompts** — someone stashes a UI card, token counter, or approval grant as a synthetic message, and the model starts replying to its own telemetry.
+2. **Stored configuration rots** — storing the system prompt as message `0` freezes yesterday's instructions into every resumed session.
+3. **Schema changes brick old sessions** — renaming or adding a plugin record either crashes deserialization or silently drops half a turn.
+4. **Branching mutates or orphans history** — cutting an alternate timeline mid-turn copies a tool call without its result, and every future provider request fails validation.
 
-So an agent that *appears* to remember is an agent that re-tells the model everything, every single turn. One turn's prompt is the whole world, rebuilt from scratch:
+In [Efferent](https://github.com/xandreeddev/efferent), there is no `messages` array. A session is one append-only journal of typed `StoredEvent` envelopes (`@xandreed/core`), and everything else — what the model sees, what the browser draws, which skills are unlocked, which actions are approved — is a pure fold over it.
 
-```ts
-// every turn: the entire world the model sees, reassembled from nothing
-const prompt = [systemPrompt, ...history, newUserMessage]
-```
+## One envelope, zero stored configuration
 
-The model is a pure function from that array to the next message. `systemPrompt` is fixed and `newUserMessage` is whatever just got typed — but `history` is the interesting one, because it has to come from *somewhere durable*. It is the only place "what happened so far" can live. The model won't hold it for you; the provider won't; the process won't survive a restart. The memory lives entirely on your side of the wire, and it is exactly as good as your discipline about keeping it.
+ADR 0003 drew a hard line: **the journal holds what happened, and nothing derived from configuration.** System prompts and tool schemas are code; they are prepended fresh on every request and never written to disk. Change a rule in your prompt today and every existing session gets the fix on its next turn.
 
-## So keep the whole history — as an append-only log
+What *does* go into the journal is a `StoredEvent`:
 
-The discipline is the simplest one available: write every message down, in order, and never touch it again. **Append-only.** Messages are inserted once and are thereafter immutable — never updated, never deleted, never reordered. One conversation is one growing sequence of rows:
+```ts title="packages/core/src/event.entity.ts"
+export const RESERVED_TAGS = ["conversation", "turn", "memory", "ui", "trace"] as const
 
-```sql
--- one row per message; written once, never updated, never deleted
-CREATE TABLE messages (
-  conversation_id TEXT    NOT NULL,
-  position        INTEGER NOT NULL,   -- 0, 1, 2, … monotonic within a conversation
-  content         TEXT    NOT NULL,   -- the schema-encoded whole message
-  created_at      INTEGER NOT NULL,
-  PRIMARY KEY (conversation_id, position)
-)
-```
+const envelope = {
+  name: EventName,                  // "core.session.turn.started" | "conversation.user.message" | "plugin.<owner>.<event>"
+  data: Schema.Json,                // plugin-defined JSON payload; storage stays schema-agnostic
+  skippable: Schema.Boolean,        // [!code highlight]
+  tags: Schema.Array(Tag),          // [!code highlight]
+  message: Schema.optionalKey(Message),
+}
 
-The two load-bearing details are `position` and that composite primary key. The store computes the next position itself, atomically, at the moment of insert — the caller never passes one:
-
-```ts title="packages/providers/src/store/sqliteStore.ts"
-INSERT INTO messages (conversation_id, position, content, created_at)
-SELECT ?1, COALESCE(MAX(position) + 1, 0), ?2, ?3
-FROM messages WHERE conversation_id = ?1
-RETURNING position // [!code highlight]
-```
-
-`COALESCE(MAX(position) + 1, 0)` means the first message lands at 0 and every later one takes the next slot. The calculation and insert are one statement, and the composite primary key makes duplicate positions impossible. The caller gets the durable position back; it never predicts one. The sequence is the store's invariant, not the caller's hope.
-
-It sounds almost too plain to write a post about. But this one rule — *the prefix never changes* — is what three completely different systems quietly depend on. Hold that thought; it's the payoff at the end.
-
-## What a message is, and how a row becomes one
-
-A message isn't free-form text. It's a tagged union — the model's turns, the user's, and tool results all have different shapes:
-
-```ts title="packages/engine/src/domain/message.entity.ts"
-export const AgentMessage = Schema.Union(UserMessage, AssistantMessage, ToolMessage)
-export type AgentMessage = typeof AgentMessage.Type
-```
-
-The store serializes that whole value into `content`. On the way up it is **decoded**, not merely parsed:
-
-```ts title="packages/providers/src/store/sqliteStore.ts"
-const decodeMessage = Schema.decodeUnknownEither(Schema.parseJson(AgentMessage))
-
-const decoded = rows.map((row) => decodeMessage(row.content)) // [!code highlight]
-```
-
-That distinction matters. A row is bytes until the schema says it is an `AgentMessage`. The current store also makes a less obvious durability choice: one undecodable row is logged and skipped instead of bricking the conversation. Strict decoding still protects the type boundary; salvage happens at row granularity. Corruption loses the corrupt turn, not every valid turn around it. The `ConversationId` threaded through all of this is branded, not a bare string, so the compiler cannot confuse it with another id-shaped value.
-
-## Resume is just: load the log and keep going
-
-Here's the part that felt like magic on Wednesday morning, with the magic removed. There is no "restore session" routine. Resuming is the same three moves as starting fresh — read the log, send it, keep appending:
-
-```ts title="packages/engine/src/loop/runAgent.ts"
-const promptPosition = yield* store.append(conversationId, {
-  role: "user",
-  content: prompt,
-})
-const fold = yield* store.latestCheckpoint(conversationId)
-const active = yield* store.listActive(conversationId)
-const messages = Option.match(fold, {
-  onNone: () => active,
-  onSome: (checkpoint) => [handoffToMessage(checkpoint.summary), ...active],
-})
-
-const onTail = (tail: ReadonlyArray<AgentMessage>) =>
-  Effect.forEach(tail, (message) => store.append(conversationId, message)) // [!code highlight]
-```
-
-Append the new prompt, load the active suffix, prepend the latest summary if one exists, then persist each completed loop tail through `onTail`. A first run and a thousandth resume are the same path — the only difference is how many rows `listActive` hands back.
-
-The placement of `onTail` matters more than the syntax. Persistence happens after each settled model/tool step, not after the entire user turn. If the process dies on step nine, steps one through eight remain. The loop owns the exact tail; the store never infers it by slicing a buffer that compaction may have reshaped.
-
-## `list` vs. `listActive`: two read paths, one truth
-
-The store exposes the history two ways, and the difference is the whole game:
-
-```ts title="packages/engine/src/ports/conversation-store.port.ts"
-readonly list:       (id: ConversationId) => Effect.Effect<ReadonlyArray<AgentMessage>, …> // the permanent record
-readonly listActive: (id: ConversationId) => Effect.Effect<ReadonlyArray<AgentMessage>, …> // only what's after the latest fold
-```
-
-`list` returns everything that ever happened — the immutable record, for browsing, audit, export. `listActive` returns only the suffix the loop actually needs to load. Same rows underneath; one read returns all of them, the other returns the tail after the most recent fold. **The record is immutable; the view narrows.** Keeping those two ideas separate is what lets an agent both "remember everything" and "not re-send everything" — which is the next section.
-
-## A checkpoint is a fold, not a delete
-
-A million-token window fills. You can't re-send a forty-thousand-line history every turn forever. The instinct is to delete or rewrite old messages — and that instinct breaks the append-only rule and everything built on it. The escape is a **checkpoint**: a single row that says *a summary stands in for everything up to position N.*
-
-```ts title="packages/engine/src/domain/message.entity.ts"
-export const Checkpoint = Schema.Struct({
-  conversationId:  ConversationId,
-  messagePosition: Schema.Number,   // "everything up to here is covered by the summary"
-  summary:         Schema.String,
-  createdAt:       Schema.Number,
+export const StoredDraft = Schema.Struct(envelope).pipe(Schema.brand("StoredDraft"))
+export const StoredEvent = Schema.Struct({
+  seq: Seq,
+  at: Schema.Number,
+  turn: TurnNumber,
+  ...envelope,
 })
 ```
 
-`checkpointAt(id, summary, position)` writes one of these at the last row covered by a fold. It deletes nothing. Afterward, `listActive` returns the rows after that position; `runAgent` synthesizes the summary back in as one handoff message. The loop sees “summary of the first 200 turns, then the last 12 verbatim” while `list` still returns all 212. A fold moves a read boundary; the originals stay put.
+Two small invariants keep this envelope honest at runtime:
 
-## One invariant, three payoffs
+- **No hand-rolled records.** `session.append` accepts a `StoredDraft`, which is branded at the type level *and* stamped at runtime with `Symbol.for("@xandreed/core/StoredDraft")` inside `stored(definition, data)`. Pass an object literal cast across the type boundary and the session plugin rejects it with `SessionRefused` (`NotADraft`). Every record in storage is guaranteed to carry the `tags` and `skippable` flag its `storedEvent` definition declared.
+- **Purpose is a tag, not a guess.** Early Efferent memories read every record that happened to carry a `message`. The moment side-work or UI records entered the log, they risked reaching the model. Today `messageOf(event)` returns `Option.some(event.message)` *only* when the record carries the `"conversation"` tag. A `"ui"` view record (`plugin.render.view`), a `"trace"` approval record (`plugin.approval.decided`), and a `"memory"` summary record live side by side in one ordered sequence without ever bleeding into each other.
 
-“Append-only” reads like tidiness. It is doing three different jobs:
+## Forward compatibility: `skippable` vs `UnknownRecord`
 
-- **Prompt caching.** Providers bill a repeated prompt *prefix* at a steep discount, keyed on it being **byte-stable**. An append-only log's prefix only ever grows; every turn after the first re-sends bytes the provider has already seen, unchanged, so all but the new tail is a cache hit. Edit one message in the middle and you invalidate the cache from that byte to the end — the mechanics are a post of its own.
-- **Non-destructive compaction.** A checkpoint narrows the active view without mutating old messages. One cold prefix rebuild pays for the fold; later turns warm against the new stable prefix.
-- **Branching.** `fork` copies messages and the latest applicable checkpoint in one SQLite transaction. A crash cannot leave a child conversation with half a history, and the parent remains immutable.
+Agents outlive single releases. New plugins ship new record types; old plugins get removed; rolling deploys run yesterday's binary against today's Postgres table.
 
-Three features, one invariant. Break “never rewrite the prefix” and you lose cache stability, explainable folds, and reproducible branches at once.
+Instead of a global union of every record in the universe, each reader declares a `Vocabulary` — the namespace prefixes it answers for, and the specific `EventName`s it knows under them:
 
-## A branch is a database operation
+```ts title="packages/core/src/journal.entity.functions.ts"
+export const readJournal =
+  (vocabulary: Vocabulary) =>
+  (events: ReadonlyArray<StoredEvent>): Result.Result<ReadonlyArray<StoredEvent>, UnknownRecord> => {
+    const known: Array<StoredEvent> = []
+    for (const event of events) {
+      if (!vocabulary.reads.some((prefix) => event.name.startsWith(prefix))) continue // [!code highlight]
+      if (vocabulary.knows.includes(event.name)) known.push(event)
+      else if (!event.skippable) { // [!code highlight]
+        return Result.fail(new UnknownRecord({
+          name: event.name,
+          seq: event.seq,
+          message: `the record ${event.name} at ${event.seq} is not known to this vocabulary and may not be skipped`,
+        }))
+      }
+    }
+    return Result.succeed(known)
+  }
+```
 
-A branch is another conversation whose prefix was copied from this one. `fork(id, upToPosition)` creates the child row, copies the bounded message prefix, and copies the latest checkpoint that still falls inside that prefix — all inside one transaction. That detail makes “branch from here” deterministic. It is not a prompt trick and not a second memory system; it is a snapshot operation over the same log.
+Three rules fall out of fourteen lines:
+
+1. **Another plugin's records are none of your business.** `CONVERSATION_VOCABULARY` reads `"core."` and `"conversation."`. When `flatMemory` reads a journal containing `plugin.skills.loaded` or `plugin.render.view`, it skips past them untouched — and storage preserves them byte for byte.
+2. **Optional plugin records degrade gracefully.** Records like `plugin.render.view` or `plugin.approval.decided` declare `skippable: true`. An older client or stripped-down worker passes over shapes it does not recognize.
+3. **Load-bearing records never vanish silently.** Core turn boundaries (`core.session.turn.started`, `core.session.turn.ended`) and conversation messages (`conversation.user.message`, `conversation.assistant.message`, `conversation.tool.result`) declare `skippable: false`. If a future kernel introduces a mandatory `conversation.*` record that an older reader doesn't understand, `readJournal` halts with `UnknownRecord` at the exact `seq` rather than feeding the model a mutilated transcript.
+
+## Four projections, one source of truth
+
+Once the journal is an immutable sequence stamped with `seq` and `turn`, state machines stop hoarding mutable caches in memory. Every subsystem reconstructs its world through a pure fold over `ReadonlyArray<StoredEvent>`:
+
+- **`sessionStateOf(events)`** folds `core.session.turn.started` and `core.session.turn.ended` through two pure transitions (`beginTurn`, `endTurn`) into `Free` or `TurnOpen`. Notes appended outside turns move nothing.
+- **`turnsOf(events)`** groups records by `event.turn` and pairs each assistant tool call with its stored `ToolResult` using the exact positional pairing rule (`pairsOf`) that `Memory` uses to build prompts — so what your test suite or inspector reads is guaranteed to match what the provider saw.
+- **`viewsOf(events)`** (ADR 0009) folds `plugin.render.view` records by `ViewId`, keeping `firstSeq` (where the card first appeared in the chat stream) while updating `view` and `seq` on subsequent replacements. Live rendering and cold page reloads run the exact same function:
+
+```ts title="packages/sdk/src/contracts/render/render.entity.functions.ts"
+export const viewsOf = (journal: ReadonlyArray<StoredEvent>): ReadonlyArray<Shown> => {
+  const shown = new Map<ViewId, Shown>()
+  for (const event of journal) {
+    Option.map(dataOf(viewEvent, event), ({ id, view }) => {
+      const first = shown.get(id)
+      shown.set(
+        id,
+        first === undefined
+          ? { id, view, firstSeq: event.seq, turn: event.turn, seq: event.seq } // [!code highlight]
+          : { ...first, view, seq: event.seq }, // [!code highlight]
+      )
+    })
+  }
+  return [...shown.values()]
+}
+```
+
+- **`loadedOf(events)` and `grantsOf(events)`** fold [active skills](/posts/skills-lazy-context/) and standing `"ApprovedAlways"` tool permissions directly from prior turns. Restart the process and the agent still has its unlocked tools and its grants, with zero side tables to drift out of sync.
+
+## Atomic branches cut only at closed turns
+
+Because every projection is a fold over the journal, conversation branching (ADR 0016) needed zero special cases in memory, skills, approvals, or UI views. A branch is simply a new session whose journal begins as a prefix copy of another session's journal — with two strict boundaries enforced by `Sessions.fork`:
+
+```ts title="packages/core/src/session.entity.functions.ts"
+export const cutOf = (
+  id: SessionId,
+  events: ReadonlyArray<StoredEvent>,
+  through?: TurnNumber,
+): Result.Result<Seq, SessionRefused> => {
+  const ends = events.filter((event) => event.name === turnEndedEvent.name)
+  const turn = through ?? ends.at(-1)?.turn
+  const end = ends.find((event) => event.turn === turn)
+  return end === undefined
+    ? Result.fail(new SessionRefused({ // [!code highlight]
+        reason: "NoClosedTurn",
+        message: through === undefined
+          ? `session ${id} has no closed turn to branch from`
+          : `turn ${through} of session ${id} is not closed: a branch is cut at the end of a closed turn`,
+      }))
+    : Result.succeed(end.seq)
+}
+
+export const branchable = (header: SessionHeader): Result.Result<SessionHeader, SessionRefused> =>
+  isReservedOwner(header.owner) // "plugin.knowledge", "plugin.facts", "plugin.tasks"
+    ? Result.fail(new SessionRefused({ // [!code highlight]
+        reason: "Unbranchable",
+        message: `session ${header.id} is kept by a plugin (${header.owner}), and is not branched`,
+      }))
+    : Result.succeed(header)
+```
+
+First, **you can never cut inside an open turn.** Cutting mid-turn would copy an unanswered tool call or an open `TurnStarted` that no scope will ever close. `cutOf` locates the exact `seq` of `core.session.turn.ended` for `through` (or the latest closed turn), and `JournalStorage.fork` copies `1..through` atomically in the store without re-announcing historical events on `Core`. Meanwhile, an open turn on the source session can keep running past the cut undisturbed.
+
+Second, **reserved `plugin.*` sessions refuse to branch (`Unbranchable`).** Plugins store cross-session facts and curated per-owner knowledge in dedicated journals owned by `plugin.facts` or `plugin.knowledge`. Allowing a user fork to clone a plugin-owned journal would let data survive an owner's GDPR erasure pass (ADR 0046).
 
 ## What it costs
 
-Honesty section. An append-only active record has bills attached.
+Making one append-only journal the sole state of a session trades three conveniences away:
 
-- **A live conversation only grows.** The store now has an explicit age-based `prune`; deleting a whole old conversation also checkpoints and truncates the WAL so disk space is actually reclaimed. What it still never does is edit the middle of a retained conversation.
-- **You re-send the active history every turn.** Stateless calls mean the per-turn token bill scales with the loaded history. Caching softens the steady state and checkpoints cap the growth, but a *cold* resume re-pays for the whole active prefix once, before the cache warms.
-- **You can't edit a message in place.** A correction is a new row the model reads *in sequence*, not a clean redaction of the mistake. That's auditable truth over a tidy buffer — usually the right trade, occasionally the annoying one.
-- **Salvage trades completeness for availability.** An undecodable row is warned and skipped. That keeps one bad row from bricking a session, but the resumed model now has a hole. The alternative — fail the whole load — is stricter and much less recoverable; the code chooses availability deliberately.
-
-## The memory is a list
-
-The agent-memory discourse always reaches for something clever — vector stores, embeddings, a "memory layer," retrieval over a knowledge base. Those have their place. But for the conversation you are actually *in*, the memory is something far dumber and far more reliable: an append-only list of messages, re-sent in full, because the model on the other end remembers nothing and never will.
-
-Statelessness isn't the limitation you engineer around. It's the property that makes the transcript the single source of truth — there is no other copy of what happened, so the list of messages *is* the agent's mind for the length of the task. Write it down, in order, and never take it back, and everything sophisticated you build on top — caching, folding, curation, the whole window lifecycle — has solid ground to stand on. Lose the discipline and none of it can be trusted. The whole trick is a table you only ever append to.
+- **Prompts aren't archived verbatim in the session.** Because system prompts and tool schemas live in code rather than the journal, reproducing an exact historical prompt six months later requires pairing the journal with the commit SHA or evaluation manifest that ran it — or capturing provider telemetry at the edge.
+- **Branches copy prefix rows instead of sharing pointers.** `JournalStorage.fork` copies records `1..through` into the new session (`INSERT INTO journal_events ... SELECT` in SQLite and Postgres). Copying $O(N)$ rows on a human "branch from here" click costs milliseconds and buys a priceless invariant: every session is one self-contained, contiguous `1..k` sequence with zero multi-parent joins on the hot read path.
+- **No silent format migrations.** Every `SessionHeader` stamps `format: JOURNAL_FORMAT` (currently `2`). Opening a turn on a mismatched format fails immediately with `FormatMismatch` while keeping `Sessions.read` open for inspection. We would rather refuse an incompatible log cleanly than mutate historical records behind your back.

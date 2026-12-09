@@ -12,7 +12,7 @@ Strip any LLM application to its load-bearing properties and you get a list: eve
 
 Read that list again as a requirements document. It's not asking for a framework. It's asking for typed failures, declarative retries, schema-driven decoding, swappable dependencies, bounded concurrency, and real cancellation — which is to say, it's asking for an effect system. The thesis of this post: **AI didn't create new engineering problems; it took the problems effect systems were built for and made them the whole application.**
 
-I'll make the case property by property. Sketches are generic; where a claim needs a production receipt, it points at [efferent](https://github.com/xandreeddev/efferent), the family of purpose-built agents I build in the open on exactly this stack.
+I'll make the case property by property. Sketches are generic; where a claim needs a production receipt, it points at [efferent](https://github.com/xandreeddev/efferent), the open-source agent framework and kernel I build on Effect 4.
 
 ## Failure is the common case, so it has to be typed
 
@@ -48,31 +48,32 @@ Every LLM boundary has the same shape: structured world in, *string* out, struct
 Schema makes the boundary a declaration:
 
 ```ts
-const Verdict = Schema.parseJson(
+const Verdict = Schema.fromJsonString(
   Schema.Struct({
-    label: Schema.Literal('approve', 'reject', 'escalate'),
+    label: Schema.Literals(['approve', 'reject', 'escalate']),
     confidence: Schema.Number,
     reason: Schema.String,
   }),
 )
 
-const verdict = yield* Schema.decodeUnknown(Verdict)(reply.text)
+const verdict = yield* Schema.decodeUnknownEffect(Verdict)(reply.text) // [!code highlight]
 // typed on success; a *value-level* failure on garbage — same channel as every other error
 ```
 
-One declaration is simultaneously the TypeScript type, the runtime validator, the precise this-field-disagreed error, and — the part specific to AI — **the JSON Schema the provider receives**. Tool definitions in `@effect/ai` derive the wire format from the same `Schema` that validates the call when it comes back; there is no second copy to drift. A model that replies with prose, a hallucinated enum value, or a string where a number belongs produces a typed decode failure your retry policy can act on — *feed the error back, ask again* — instead of an exception your process eats at 3 a.m.
+One declaration is simultaneously the TypeScript type, the runtime validator, the precise this-field-disagreed error, and — the part specific to AI — **the JSON Schema the provider receives**. Tool definitions in `effect/ai` (shipped directly inside Effect 4's `effect` package) derive the wire format from the same `Schema` that validates the call when it comes back; there is no second copy to drift. A model that replies with prose, a hallucinated enum value, or a string where a number belongs produces a typed decode failure your retry policy can act on — *feed the error back, ask again* — instead of an exception your process eats at 3 a.m.
 
 ## Provider churn is the climate, not the weather
 
 Three frontier vendors ship breaking model improvements quarterly; pricing changes overnight; the model you'd pick today didn't exist when you started the repo. Architecture that hard-binds to a provider SDK converts every one of those events into a refactor. The effect-system answer is the oldest trick in the book — the dependency is a *service*, the SDK lives behind it:
 
 ```ts
-class LanguageModel extends Context.Tag('LanguageModel')<LanguageModel, {
-  readonly generate: (p: Prompt) => Effect.Effect<Completion, ModelError>
-}>() {}
+class LanguageModel extends Context.Service<
+  LanguageModel,
+  { readonly generate: (p: Prompt) => Effect.Effect<Completion, ModelError> }
+>()('app/LanguageModel') {}
 ```
 
-Everything interesting follows from the tag. Implementations are layers, so provider choice is wiring, not plumbing through forty call sites. Tests provide a scripted model and run the *real* application logic against canned replies — no mocking framework, no HTTP interception. And because `@effect/ai` ships this tag as a shared vocabulary, the ecosystem's adapters all speak it. In [efferent](https://github.com/xandreeddev/efferent), the live router reloads the selected provider and credentials on every call, so a `:model` switch applies to the next message. The modularity isn't an architecture you maintain; it's what services-as-values *do*.
+Everything interesting follows from the service contract. Implementations are `Layer`s, so provider choice is wiring at the edge, not plumbing through forty call sites. Tests provide `scriptedModel` and run the *real* application loop against deterministic replies — no mocking framework, no HTTP interception. And because `effect/ai` ships `LanguageModel` as a standard service, failover across vendors is a value too: Effect 4's `ExecutionPlan` lets [efferent](https://github.com/xandreeddev/efferent)'s `planned(plan)` retry `anthropicModel` on transient errors and fall back to a local or OpenAI-compatible `Layer` before the first token streams, without touching a line of the agent's turn loop. The modularity isn't an architecture you maintain; it's what services-as-values *do*.
 
 ## Concurrency you can put a number on
 
@@ -106,7 +107,7 @@ That's the whole argument in seven lines: nothing in it is a framework feature b
 
 One more property, specific to this moment: most new code is now written with coding agents in the loop, and the same machinery that makes Effect good to *run* AI makes it good to be *written by* AI. Typed error channels mean a generated function can't silently swallow failures; the `R` channel makes a generated change's new dependencies visible in its signature; greppable, compiler-enforced rules survive a contributor that never reads the style guide. An agent iterating against `tsc` converges on coherent programs before a human reviews them. [efferent](https://github.com/xandreeddev/efferent) is the existence proof I can offer — an agent system built *on* Effect, largely *by* agents, where the architecture's rules held because the compiler enforced them.
 
-## Where the argument doesn't apply
+## What it costs: where the argument doesn't apply
 
 Honesty section. A cron job that sends one prompt and writes the reply to a file does not need an effect system — `fetch`, `try/catch`, ship it. The argument above is load-bearing only when the AI calls are *the application*: many call sites, real concurrency, real money, more than one provider over the product's life. Below that threshold, Effect's learning curve buys you ceremony; above it, the curve amortizes over every incident you don't have. And the curve is real — fiber stack traces, a large vocabulary, a hiring pool that mostly hasn't seen it. I'd rather onboard someone to `yield*` than onboard them to our bespoke retry loop, but that's a judgment call, and it's only obvious after the third 2 a.m. rate-limit incident.
 
