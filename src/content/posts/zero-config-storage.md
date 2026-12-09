@@ -1,119 +1,159 @@
 ---
-title: 'SQLite is the easy part; durability is the feature'
-description: 'Efferent starts with one local file, then earns trust with versioned migrations, owner-only WAL files, decoded salvage reads, transactional forks, and pruning that really reclaims space.'
-pubDate: 2026-06-27
-tags: [effect, agents, ux]
+title: 'One journal contract from localStorage to multi-writer Postgres'
+description: 'How six JournalStorage operations and a careless-stub conformance kit take an agent from a single SQLite file to multi-server Postgres with expiring turn claims, notes beside turns, and SSE feeds.'
+pubDate: 2026-11-29
+tags: [effect, agents, postgres]
 series:
   name: 'How an agent remembers'
   order: 3
 ---
 
-“Use SQLite by default” is good product advice and not much of an implementation story. The interesting failures arrive after the first run works.
+Every agent prototype looks effortless when one process owns one SQLite file on a laptop.
 
-What happens when a schema changes six months later? When one message row is corrupt? When two Smith processes open the same workspace? When a branch crashes halfway through copying history? When `DELETE` succeeds but the WAL keeps the file just as large? When tool output containing a secret lands in a sidecar created with the wrong permissions?
+The rewrite usually hits ninety days later. You deploy three stateless Node workers behind a load balancer. Worker A crashes mid-stream while holding a turn open, locking the user out of their conversation. A user types *"stop, don't touch `schema.sql`"* in the browser while Worker B is mid-turn, and writing their message straight to the database lands between an assistant's `tool-call` and its `tool-result`, poisoning every future provider call. Meanwhile, a dropped mobile connection reconnects with `Last-Event-ID: 42` and expects zero missed records and zero duplicates.
 
-Efferent's current conversation store answers those questions in about one file: `packages/providers/src/store/sqliteStore.ts`. SQLite removes the setup ceremony. The durability posture is what makes “the agent remembers” a promise rather than a demo.
+Most teams respond by throwing out their local storage layer and tangling Redis locks, pub/sub buses, and Postgres row leases directly into their agent loop.
 
-## One file, created before the user thinks about storage
+In [Efferent](https://github.com/xandreeddev/efferent), the browser's `webStorageJournal`, a local folder's `directoryJournal`, a dual-runtime `sqliteJournal`, and a multi-server `postgresJournal` all implement the exact same six-method `JournalStorage` port (`@xandreed/core`) — and every multi-writer coordination primitive is built on optimistic sequence numbers and the store's own clock.
 
-Smith opens a workspace-local database and creates its parent directory on demand. There is no server, connection string, or migration command. The schema owns its own lifecycle.
+## Six operations, proven against careless stubs
 
-```ts title="packages/providers/src/store/sqliteStore.ts"
-const database = new Database(dbPath, { create: true })
-chmodSync(dbPath, 0o600) // [!code highlight]
-database.exec("PRAGMA journal_mode = WAL;")
-database.exec("PRAGMA busy_timeout = 5000;")
-migrate(database)
+`JournalStorage` knows nothing about LLMs, prompts, or plugins. It stores an immutable `SessionHeader` and an ordered sequence of `StoredEvent` JSON envelopes per session (ADRs 0010, 0043, 0044):
+
+```ts title="packages/core/src/journal-storage.port.ts"
+export class JournalStorage extends Context.Service<JournalStorage, {
+  readonly create: (header: SessionHeader) => Effect.Effect<void, JournalStorageError>
+  readonly append: (
+    id: SessionId,
+    expectedSeq: Seq, // [!code highlight]
+    turn: TurnNumber,
+    event: StoredDraft,
+    options?: { readonly before?: number }, // [!code highlight]
+  ) => Effect.Effect<StoredEvent, JournalStorageError>
+  readonly read: (id: SessionId, from?: Seq) => Effect.Effect<Journal, JournalStorageError>
+  readonly list: Effect.Effect<ReadonlyArray<SessionHeader>, JournalStorageError>
+  readonly fork: (header: SessionHeader & { readonly branch: Branch }) => Effect.Effect<void, JournalStorageError>
+  readonly now: Effect.Effect<number, JournalStorageError> // [!code highlight]
+}>()("@xandreed/core/JournalStorage") {}
 ```
 
-The ordering of those lines is not cosmetic.
+Every adapter must pass `journalStorageConformance` — and in `journal-storage.conformance.test.ts`, we test the conformance kit *itself* against deliberately broken implementations: a `forgetful` stub that acknowledges writes and drops them, a `trusting` stub that ignores `expectedSeq` conflicts, and a deadline-blind stub that ignores `before`. No check in the kit is allowed to pass by accident.
 
-`chmod` happens **before** WAL mode creates `-wal` and `-shm` sidecars, so they inherit owner-only permissions. Conversation rows contain everything the model saw, including file contents and shell output. Treating the database as ordinary cache data would quietly widen access to secrets.
+On a single machine (`@xandreed/sdk/node`), `sqliteJournal` acquires an exclusive writer lock (`holdWriter`), uses `WITHOUT ROWID` tables keyed on `(session, seq)`, and runs seamlessly on both Bun and Node 24 without native C++ addons:
 
-WAL lets readers proceed while a writer commits. `busy_timeout` makes a second process wait up to five seconds for a lock rather than turning normal overlap into an instant `SQLITE_BUSY`. Neither setting is exciting until the first time two terminals point Smith at the same repo.
+```ts title="packages/sdk/src/node/journal-sqlite/sqlite-journal.adapter.ts"
+const onBun = typeof process.versions.bun === "string"
 
-## Migrations are an append-only array
+// Non-literal specifier so Bun 1.3.0 never tries to resolve node:sqlite at link time (ADR 0050).
+const loadSqlite = <M>(specifier: string): Promise<M> => import(specifier) // [!code highlight]
 
-The schema version lives in SQLite's own `PRAGMA user_version`. Startup slices the migration array from that version, runs each remaining step in a transaction, then records the new length:
-
-```ts title="packages/providers/src/store/sqliteStore.ts"
-const migrate = (db: Database): void => {
-  const version = (db.query("PRAGMA user_version").get() as {
-    user_version: number
-  }).user_version
-
-  MIGRATIONS.slice(version).forEach((step) =>
-    db.transaction(() => db.exec(step))(),
-  )
-  db.exec(`PRAGMA user_version = ${MIGRATIONS.length}`)
-}
+const connect = (path: string, readOnly: boolean): Promise<Connection> =>
+  onBun
+    ? loadSqlite<{ readonly Database: typeof BunDatabase }>("bun:sqlite").then(/* ... */)
+    : loadSqlite<{ readonly DatabaseSync: typeof NodeDatabaseSync }>("node:sqlite").then(/* ... */)
 ```
 
-The rule is simple: schema growth appends to `MIGRATIONS`; released entries are never edited. The first migration is idempotent because pre-versioning databases may already contain the initial tables while still reporting version zero.
+When a single-writer process boots, it runs `recoverTurns` once to close any leftover `TurnOpen` sessions from a crashed PID as `Abandoned`.
 
-Bundling migrations as strings beside the store avoids a packaging trap. A source-run TypeScript CLI cannot forget to include a migrations directory in its publish artifact when there is no external directory to include. Code and schema history cross the boundary together.
+## Multi-writer Postgres without distributed locks
 
-## Positions are assigned by the database
+In a multi-server deployment, no process owns the database, so `recoverTurns` cannot guess whether an open turn belongs to a dead container or a live sibling halfway through a tool call.
 
-Messages form an ordered log. The caller never asks for the current maximum and then inserts the next number — that would split one invariant across two operations. One statement calculates, inserts, and returns the durable position:
+`postgresJournal` (ADR 0038) runs every operation inside a `READ COMMITTED` transaction with `SET LOCAL statement_timeout` and `lock_timeout` bounds so a wedged query rolls back cleanly instead of leaving an indeterminate commit. Two servers racing to open turn 5 on the same session both read `last = 18` and call `append(id, 18, ...)`. One commits `(session, 19)` under the `journal_place` primary key; the other hits `SeqConflict`, which `Sessions` translates into `SessionBusy` (or retries around `admit`). Zero advisory locks are held during turns.
 
-```ts title="packages/providers/src/store/sqliteStore.ts"
-INSERT INTO messages (conversation_id, position, content, created_at)
-SELECT ?1, COALESCE(MAX(position) + 1, 0), ?2, ?3
-FROM messages WHERE conversation_id = ?1
-RETURNING position
-```
+How do you fence and expire a dead worker's turn without a lock server? By stamping a deadline on the turn's start and judging expiry by **the database's own statement clock** (ADRs 0043, 0044):
 
-The composite primary key `(conversation_id, position)` is the final arbiter. Sequence belongs to the store, not to whichever loop happens to be appending today.
-
-## Decode strictly, salvage locally
-
-Reading `JSON.parse(row.content) as AgentMessage` would turn disk bytes into a trusted domain value by assertion. The store instead composes JSON parsing with the `AgentMessage` schema:
-
-```ts title="packages/providers/src/store/sqliteStore.ts"
-const decodeMessage = Schema.decodeUnknownEither(
-  Schema.parseJson(AgentMessage),
+```ts title="packages/sdk/src/node/journal-postgres/postgres-journal.adapter.ts"
+const clock = Effect.flatMap(
+  sql`SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::float8 AS now`, // [!code highlight]
+  (rows) => Effect.fromResult(Result.mapBoth(decodeClock(rows[0]), {
+    onFailure: () => unreadable("the database's clock"),
+    onSuccess: (row) => row.now,
+  })),
 )
 ```
 
-The surprising choice comes next. A row that fails decoding is logged and skipped; valid neighbors still load. That is not the only defensible policy. Failing the entire conversation would be stricter and can make one old or corrupt row unrecoverable through the product.
+Notice `clock_timestamp()`, not SQL's `now()`. Inside a Postgres transaction, `now()` freezes at the timestamp when the transaction began; `clock_timestamp()` reads the true wall clock at the moment the `INSERT` runs — and never trusts drifted NTP clocks across application containers.
 
-Efferent chooses row-granular salvage: preserve the typed boundary, admit the hole, keep the rest available. The warning includes the operation and conversation id so the loss is observable. Silent casts would hide corruption; fail-whole would amplify it.
+When you configure `sessions({ claim: { holdFor: "5 minutes" }, admit })`, opening a turn records `holdFor` on `core.session.turn.started`, and every subsequent write from that turn passes `{ before: startedAt + holdForMs }` into `storage.append`:
 
-## A branch must be atomic
-
-`:branch` creates a new conversation from a chosen point in the trail. That operation copies three related things: the conversation metadata, the bounded message prefix, and the latest checkpoint whose covered position falls inside that prefix.
-
-All three writes happen in one transaction:
-
-```ts title="packages/providers/src/store/sqliteStore.ts"
-db.transaction(() => {
-  insertConversation(forkId, source)
-  copyMessages(id, forkId, upToPosition)
-  copyApplicableCheckpoint(id, forkId, upToPosition)
-})()
+```ts title="packages/sdk/src/node/journal-postgres/postgres-journal.adapter.ts"
+const at = yield* clock
+if (options?.before !== undefined && at >= options.before) { // [!code highlight]
+  return yield* Effect.fail(new JournalStorageError({
+    reason: "PastDeadline",
+    message: `an append at ${at} was to be stored before ${options.before}`,
+  }))
+}
+const stored: StoredEvent = { seq: Seq.make(expectedSeq + 1), at, turn, ...event }
 ```
 
-Without the transaction, a crash can leave a branch that exists in the picker but contains half a trail or a checkpoint pointing past its copied messages. “Branch” is one domain action, so the database sees one commit.
+If Worker A stalls past five minutes and wakes up from a pause or partition, Postgres rejects its write inside the transaction with `PastDeadline`. When Worker B arrives for the next turn, it compares `startedAt + holdFor` against `storage.now`, closes the expired turn as `Abandoned` (`expired: true`), and opens the new turn immediately.
 
-This is a recurring rule in small local tools: SQLite does not make an operation atomic merely because everything is in one file. You still have to draw the transaction boundary around the user's concept.
+## Notes beside turns, and SSE feeds from `Last-Event-ID`
 
-## Delete is not the same as reclaim
+Because `append` fences on `expectedSeq` rather than holding a session-wide mutex, an open turn does not have to be a journal's *only* writer (ADR 0040).
 
-The store can prune conversations older than a cutoff. It deletes their messages, checkpoints, and metadata in one transaction, then runs:
+`Sessions.note(id, decide)` runs an optimistic check-then-append outside any turn: read the journal, run pure `decide(events)`, and append at `expectedSeq` (retrying `decide` up to eight times on `SeqConflict`). Meanwhile, the open turn simply lands its next write at `expectedSeq + 1`. One guard protects prompt integrity: while a turn is open, `Sessions.note` refuses any `"conversation"`-tagged record with `ConversationInTurn`.
 
-```sql
-PRAGMA wal_checkpoint(TRUNCATE);
+That is how `enqueue` and `takeSteers` (ADR 0042) deliver mid-turn user steering across multiple servers without touching Redis:
+
+```ts title="packages/sdk/src/contracts/queue/queue.usecase.ts"
+export const enqueue = Effect.fn("queue.enqueue")(function* (
+  session: SessionId,
+  id: QueueId,
+  input: QueueInput,
+  options: { readonly capacity?: number } = {},
+) {
+  const sessions = yield* Sessions
+  const noted = yield* sessions.note(session, enqueued(id, input, options)) // [!code highlight]
+  return noted.result
+})
+
+export const takeSteers = Effect.fn("queue.take_steers")(function* (session: OpenSession) {
+  const taken: Array<WaitingInput> = []
+  for (;;) {
+    const one = yield* session.transact((events) => {
+      const steer = steerable(events) // [!code highlight]
+        ? waitingOf(events).find((input) => input.input.delivery === "steer")
+        : undefined
+      return Effect.succeed({
+        draft: Option.map(Option.fromNullishOr(steer), takenDraft),
+        result: Option.fromNullishOr(steer),
+      })
+    })
+    if (Option.isNone(one.result)) return taken
+    taken.push(one.result.value)
+  }
+})
 ```
 
-That last line is the difference between logical deletion and the user seeing disk space return. In WAL mode, deleted pages can remain in the log; a prune command that never checkpoints the WAL satisfies SQL and disappoints the filesystem.
+`enqueue` writes a `plugin.queue.enqueued` note from any HTTP worker — idempotent by `QueueId` on retry — and [the host's loop](/posts/agent-loop-anatomy/) drains waiting steers via `session.transact` strictly when `steerable(events)` holds (never while a tool call is waiting for its result). Cross-process cancellation (`Sessions.cancel`, ADR 0041) uses the exact same optimistic append path, writing `Interrupted` (`cancelled: true`) so whichever server holds the turn halts at its next write or scope boundary.
 
-Pruning works at conversation granularity. It never edits the middle of a retained transcript, so prompt-prefix stability and auditability remain intact.
+On the read side, `Feed.frames(session, owner, after, project)` and `serveSse` (ADR 0039) turn any `JournalStorage` into a resumable browser stream:
 
-## What the default costs
+```ts title="packages/sdk/src/contracts/feed/feed.usecase.ts"
+export const serveSse = <E, R>(frames: Stream.Stream<FeedFrame, E, R>, peer: SsePeer): Effect.Effect<void, E, R> =>
+  Effect.flatMap(Ref.make(false), (started) => {
+    const first = Ref.getAndSet(started, true)
+    const send = (frame: FeedFrame) => Effect.flatMap(first, (sent) =>
+      sent ? peer.write(encodeSse(frame)) : Effect.andThen(peer.write(ssePreamble), peer.write(encodeSse(frame))))
+    return Stream.runForEach(frames, send).pipe(
+      Effect.exit,
+      Effect.flatMap((exit) => Effect.flatMap(Ref.get(started), (wrote) => Exit.match(exit, {
+        onSuccess: () => Effect.andThen(wrote ? Effect.void : peer.write(ssePreamble), peer.end),
+        onFailure: (cause) => Effect.andThen(wrote ? peer.end : peer.refuse(statusOf(Cause.findErrorOption(cause))), exit), // [!code highlight]
+      }))),
+    )
+  }).pipe(Effect.raceFirst(peer.closed), Effect.withSpan("feed.serve_sse"))
+```
 
-Efferent is a local, source-run agent and chooses one-process SQLite semantics. A shared service would need a different adapter and a concurrency review, not an environment variable pretending two databases are interchangeable.
+Because `serveSse` holds back the HTTP `200 text/event-stream` preamble until the first frame clears `ownedBy(journal, owner)`, a missing or unauthorized session receives a real `403` or `503` status instead of an empty stream that `EventSource` retries forever. Once open, it replays stored records after `Last-Event-ID` (`after`), emits `FeedReady`, and tails live records and cursor-free token previews until the peer disconnects.
 
-Row salvage can hide a missing turn behind a warning. A five-second busy timeout delays rather than solves pathological contention. Embedded migration strings demand discipline never to rewrite history. WAL adds sidecars and operational details a toy `new Database()` example omits.
+## What it costs
 
-Those are the real contents of “zero config.” The user performs no setup because the program has taken responsibility for permissions, migrations, concurrency, corruption, atomicity, and reclamation. SQLite is what makes that responsibility tractable. It is not what makes it disappear.
+Running one minimal contract from `localStorage` to multi-server Postgres makes three deliberate trade-offs:
+
+- **Envelopes are opaque JSON text in SQL.** `postgresJournal` stores `(session, seq, event)` rather than normalizing plugin fields into relational columns. Cross-session dashboards belong in read-side projections (`SessionIndex`, event listeners, or OTLP telemetry), keeping the write path schema-free when plugins evolve.
+- **`holdFor` is a hard run deadline, not a heartbeat lease.** Turn writes do not extend `holdFor`. We chose a fixed ceiling over background heartbeat fibers because a process stuck in a retry loop *will* happily keep pinging a heartbeat while making zero progress; sizing `holdFor` to your maximum turn SLA fences both crashes and zombies.
+- **Hot single-session contention is bounded, not queued forever.** If nine concurrent writers hammer `Sessions.note` on the exact same session at the exact same millisecond, the ninth retry gives up cleanly with `Contended` rather than spinning unboundedly against Postgres.

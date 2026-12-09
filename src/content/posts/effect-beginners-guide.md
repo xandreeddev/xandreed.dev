@@ -80,7 +80,7 @@ const getUser = (id: number) =>
 // still nothing has run — getUser(1) returns a description
 ```
 
-Mental translation table: `async function` → `Effect.gen(function* () { … })`, `await x` → `yield* x`, `return v` → `return v`. That's it. If you can read async/await, you can read 90% of real-world Effect code right now.
+Mental translation table: `async function` → `Effect.gen(function* () { … })`, `await x` → `yield* x`, `return v` → `return v`. In Effect 4, when a named function at a boundary does nothing *but* return `Effect.gen(…)`, you write `Effect.fn('users.get')(function* (id: number) { … })` — identical generator ergonomics, plus an automatic trace span and call-site stack frame attached for free. If you can read async/await, you can read 90% of real-world Effect code right now.
 
 So far this is async/await with extra ceremony. The next three sections are where the ceremony starts paying rent.
 
@@ -88,26 +88,29 @@ So far this is async/await with extra ceremony. The next three sections are wher
 
 Here's `getUser`'s inferred type so far: `Effect<unknown, UnknownException>`. Both type parameters are mush — `unknown` success, vague failure. Let's fix the failure side first, because this is Effect's sharpest difference from Promises.
 
-Define errors as **tagged classes** — a name on the type, checked by the compiler:
+Define errors as **tagged error classes** — a `_tag` literal on the type, backed by `Schema` (or `Data.TaggedError` for plain unserialized values) and checked by the compiler:
 
 ```ts
-import { Data, Effect } from 'effect'
+import { Effect, Schema } from 'effect'
 
-class NetworkError extends Data.TaggedError('NetworkError')<{ cause: unknown }> {}
-class UserNotFound extends Data.TaggedError('UserNotFound')<{ id: number }> {}
+class NetworkError extends Schema.TaggedError<NetworkError>()('NetworkError', {
+  cause: Schema.Defect(),
+}) {}
+class UserNotFound extends Schema.TaggedError<UserNotFound>()('UserNotFound', {
+  id: Schema.Number,
+}) {}
 
-const getUser = (id: number) =>
-  Effect.gen(function* () {
-    const res = yield* Effect.tryPromise({
-      try: () => fetch(`https://api.example.com/users/${id}`),
-      catch: (cause) => new NetworkError({ cause }), // [!code highlight]
-    })
-    if (res.status === 404) return yield* Effect.fail(new UserNotFound({ id }))
-    return yield* Effect.tryPromise({
-      try: () => res.json(),
-      catch: (cause) => new NetworkError({ cause }),
-    })
+const getUser = Effect.fn('users.get')(function* (id: number) {
+  const res = yield* Effect.tryPromise({
+    try: () => fetch(`https://api.example.com/users/${id}`),
+    catch: (cause) => new NetworkError({ cause }), // [!code highlight]
   })
+  if (res.status === 404) return yield* Effect.fail(new UserNotFound({ id }))
+  return yield* Effect.tryPromise({
+    try: () => res.json(),
+    catch: (cause) => new NetworkError({ cause }),
+  })
+})
 // type: Effect<unknown, NetworkError | UserNotFound>
 ```
 
@@ -125,7 +128,7 @@ Sit with that for a second, because it's the moment Effect clicked for me. In Pr
 
 ## Structure from strangers: Schema
 
-The success side is still `unknown`, because `res.json()` returns whatever the server felt like sending. The companion library `effect/Schema` turns "I hope it's a user" into "decode it or fail like everything else":
+The success side is still `unknown`, because `res.json()` returns whatever the server felt like sending. Built-in `Schema` turns "I hope it's a user" into "decode it in the `Effect` channel or fail like everything else":
 
 ```ts
 import { Schema } from 'effect'
@@ -135,12 +138,13 @@ const User = Schema.Struct({
   name: Schema.String,
   email: Schema.String,
 })
+type User = typeof User.Type
 
 // inside getUser, replace the res.json() line:
 const raw = yield* Effect.tryPromise({ try: () => res.json(), catch: (c) => new NetworkError({ cause: c }) })
-const user = yield* Schema.decodeUnknown(User)(raw) // [!code highlight]
+const user = yield* Schema.decodeUnknownEffect(User)(raw) // [!code highlight]
 return user
-// type: Effect<{ id: number; name: string; email: string }, NetworkError | UserNotFound | ParseError>
+// type: Effect<User, NetworkError | UserNotFound | Schema.SchemaError>
 ```
 
 One declaration gives you the type, the validator, and a precise error explaining exactly which field disagreed. The bad-data failure rides the same error channel as everything else — no try/catch, no `as User` lie.
@@ -169,32 +173,34 @@ This is the section to show a Promise-pilled colleague. Nobody misses their hand
 
 ## Services: the `R` finally matters
 
-One more idea and you have the full type. Real programs depend on things — a database, a clock, an API client — and testing them means substituting those things. Effect's answer: declare a dependency as a **tag**, use it as if it existed, and let `R` track the debt.
+One more idea and you have the full type. Real programs depend on things — a database, a clock, an API client — and testing them means substituting those things. Effect 4's answer: declare a dependency as a **`Context.Service`** with a stable key, use it as if it existed, and let `R` track the debt.
 
 ```ts
 import { Context, Effect, Layer } from 'effect'
 
-class UsersApi extends Context.Tag('UsersApi')<
+class UsersApi extends Context.Service<
   UsersApi,
-  { readonly byId: (id: number) => Effect.Effect<User, NetworkError | UserNotFound> }
->() {}
+  { readonly byId: (id: number) => Effect.Effect<User, NetworkError | UserNotFound | Schema.SchemaError> }
+>()('app/UsersApi') {}
 
-const greeting = (id: number) =>
-  Effect.gen(function* () {
-    const api = yield* UsersApi          // "I need this" — adds UsersApi to R // [!code highlight]
-    const user = yield* api.byId(id)
-    return `hello, ${user.name}`
-  })
-// type: Effect<string, NetworkError | UserNotFound, UsersApi> — the debt is visible
+const greeting = Effect.fn('users.greeting')(function* (id: number) {
+  const api = yield* UsersApi // "I need this" — adds UsersApi to R // [!code highlight]
+  const user = yield* api.byId(id)
+  return `hello, ${user.name}`
+})
+// type: Effect<string, NetworkError | UserNotFound | Schema.SchemaError, UsersApi> — the debt is visible
 ```
 
 `greeting` compiles without any implementation existing. Implementations come as **layers**, and you pick one at the edge:
 
 ```ts
-const UsersApiLive = Layer.succeed(UsersApi, { byId: resilientGetUser })
-const UsersApiTest = Layer.succeed(UsersApi, {
-  byId: (id) => Effect.succeed({ id, name: 'test user', email: 't@example.com' }),
-})
+const UsersApiLive = Layer.succeed(UsersApi, UsersApi.of({ byId: resilientGetUser }))
+const UsersApiTest = Layer.succeed(
+  UsersApi,
+  UsersApi.of({
+    byId: (id) => Effect.succeed({ id, name: 'test user', email: 't@example.com' }),
+  }),
+)
 
 await Effect.runPromise(greeting(1).pipe(Effect.provide(UsersApiLive))) // prod
 await Effect.runPromise(greeting(1).pipe(Effect.provide(UsersApiTest))) // tests — no mocking library
@@ -204,9 +210,11 @@ Providing *subtracts* from `R`; a fully provided program has `R = never` and is 
 
 ## What to ignore at first
 
-Effect's real beginner tax isn't the concepts — you just read all of them — it's the **surface area**. The library ships fibers, streams, STM, metrics, schedules, scopes, runtimes, and a dozen data types, and the docs present them with equal enthusiasm. Day-one advice: the ten exports in this guide (`succeed`, `fail`, `sync`, `tryPromise`, `gen`, `runPromise`, `catchTag`, `retry`, `Data.TaggedError`, `Schema.Struct` + `Context.Tag`/`Layer` as a pair) cover the overwhelming majority of application code. Treat everything else as a standard library you'll look up when a problem demands it — concurrency primitives when you fan out, `Stream` when you process sequences, `Scope` when resources need guaranteed cleanup. They're excellent. They can wait.
+Effect's real beginner tax isn't the concepts — you just read all of them — it's the **surface area**. Effect 4 ships fibers, streams, HTTP, AI primitives, observability, schedules, scopes, and a dozen data types in one package, and the docs present them with equal enthusiasm. Day-one advice: the ten exports in this guide (`succeed`, `fail`, `sync`, `tryPromise`, `gen` / `fn`, `runPromise`, `catchTag`, `retry`, `Schema.TaggedError`, `Schema.Struct` + `Schema.decodeUnknownEffect`, and `Context.Service`/`Layer` as a pair) cover the overwhelming majority of application code. Treat everything else as a standard library you'll look up when a problem demands it — concurrency primitives when you fan out, `Stream` when you process sequences, `Scope` when resources need guaranteed cleanup. They're excellent. They can wait.
 
-And one honest cost up front: stack traces become fiber traces, type errors on mis-wired layers are accurate but verbose, and for the first week `yield*` will feel like typing with gloves on. The week after, plain async/await starts feeling like the gloves.
+## What it costs
+
+One honest cost up front: stack traces become fiber traces, type errors on mis-wired layers are accurate but verbose, Effect 3 tutorials online still show retired names (`Context.Tag`, `Schema.decodeUnknown`, `Either` instead of `Result`), and for the first week `yield*` will feel like typing with gloves on. The week after, plain async/await starts feeling like the gloves.
 
 ## How to actually start
 

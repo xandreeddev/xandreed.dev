@@ -1,219 +1,153 @@
 ---
-title: 'An agent loop is a while loop with good manners'
-description: 'One agent turn, dissected: exits, breakers, and recovery paths are the actual engineering — in a loop whose own codebase bans the while statement.'
-pubDate: 2026-05-25
+title: 'Why we deleted our agent engine: your program is the loop'
+description: 'We replaced a 540-line step engine and 30 lifecycle hooks with two functions that store what they produce — modelAnswer and callTool — inside an ordinary Effect generator.'
+pubDate: 2026-11-08
 tags: [agents, effect, ai]
 series:
-  name: 'Building a coding agent'
-  order: 1
+  name: 'Architecture of an agent kernel'
+  order: 2
 ---
 
-"Agentic loop" is doing a lot of mystical work in 2026. Say it in a talk and people picture planners, graph executors, some emergent decision engine humming inside the framework. Here is what it actually is: assemble a prompt, call the model once, run whatever tools it asked for, append everything to a list, and go again — until the model stops asking. A while loop with good manners.
+At 540 lines, `packages/engine/src/loop/loop.ts` had become the file every feature in [Efferent](https://github.com/xandreeddev/efferent) had to negotiate with.
 
-That's not a dismissal. It's the load-bearing observation of this post, because once the loop itself stops being magic, you can see where the engineering really lives: in what gets assembled each lap, in who decides when to stop, in what the loop tells the outside world, and in what happens when the model emits garbage. The edges, not the center.
+Need to drain a user message that arrived while `bash` was running? Add a `pendingInput` seam between step phases. Need to run a compaction pass before the third tool call? Add an `onBeforeModel` hook. Need a custom stall breaker for a pull-request reviewer, or a per-tool confirmation prompt in a terminal UI, or a step cap that returns a structured verdict instead of prose? Three more callbacks, two more option structs, another lifecycle diagram to explain which hook fires before `onTail`.
 
-Everything below is lifted from [efferent](https://github.com/xandreeddev/efferent)'s agent kernel, where the entire loop is one file — `packages/engine/src/loop/loop.ts`, ~540 lines. And that file demands a confession before the dissection starts: **it contains no `while`.** It can't. The repo's own quality gates ban loop statements outright (`effect/no-loop-statements`, enforced at a zero baseline alongside `no-try-catch` and `no-let` — one violation anywhere fails the build). The loop is written as a fold: `Effect.iterate` over a single immutable state value, stepping once per turn until the state says stop. The *shape* of a while loop survived. The statement didn't. Keep that in mind; the post ends up arguing it's not a paradox at all.
+Every agent framework starts by owning the loop because the loop feels like the product. Six months later, the framework's loop is an interpreter for a bad domain-specific language made of thirty lifecycle hooks, and every real application spends half its code fighting the call order.
 
-## One turn, in ten naive lines
+In Efferent `0.23.0` (ADR 0036), we deleted the engine, deleted `Agent.define`, deleted `@xandreed/runtime`, and retired sixteen `@xandreed/plugin-*` packages. In their place, the kernel ships **no loop at all**. Your program is the loop.
 
-First, vocabulary. A **turn** (the code also says *step*) is one full lap: build the prompt, make one model call, execute any tools, append the results. A **tool call** is the model replying not with prose but with a structured request — "run `read_file` with these arguments" — and a **finish reason** is the provider's label for why generation stopped: it ran out of things to say (`'stop'`), or it stopped *on purpose* because it wants tool results before continuing (`'tool-calls'`).
+## What every loop was copying
 
-With those three terms, the whole architecture fits in a sketch:
+Before we deleted the stock loop, we tried writing three different hosts — an interactive chat, a headless evaluation runner, and `efferent-review` — directly over Effect AI's `LanguageModel` and `Toolkit`.
 
-```ts
-let messages = [...history, { role: 'user', content: prompt }]
+The control flow of each host wanted to be different. The chat wanted to take steering messages between steps; the reviewer wanted deterministic diff checks before letting the model conclude; the lesson runner wanted a strict five-step ceiling. None of that belonged in a shared engine.
 
-while (true) {
-  const res = await llm.generate({ system, messages, tools })
-  messages.push(...res.newMessages) // assistant text + tool calls + tool results
-  if (res.finishReason !== 'tool-calls') break // the model stopped asking
-}
+What *did* repeat, almost character for character, were two small blocks inside the `for` loop — and where hosts copied them by hand, subtle bugs crept in:
 
-return res.text
+1. **Folding one streamed model call into one durable assistant record.** Read `text-delta`, `tool-params-delta`, `tool-call`, `finish`, and `response-metadata`; fail cleanly if the stream emits an `error` part so a cut answer is never stored as whole; provide `CurrentTurn` while the stream runs; append `conversation.assistant.message`.
+2. **Running one tool call and storing its outcome.** Execute the handler under `CurrentTurn`, catch typed failures *and* unexpected handler defects as failed tool results so the model can recover, record the `tool.call` span, and append `conversation.tool.result` — because a tool result that isn't stored leaves an unanswered call in the journal.
+
+ADR 0004 turned those two blocks into plain functions — `modelAnswer` and `callTool` — and left the `for` loop in your hands.
+
+## Twenty-five lines of ordinary control flow
+
+Here is a complete tool-using turn on `@xandreed/core` and `@xandreed/sdk` with mid-turn steering:
+
+```ts title="packages/sdk/src/tools.test.ts"
+import { Effect } from "effect"
+import { LanguageModel, Prompt } from "effect/ai"
+import { Sessions, userMessage, type SessionId } from "@xandreed/core"
+import { callTool, Memory, modelAnswer, takeSteers } from "@xandreed/sdk"
+
+const SYSTEM = "Use a tool when it helps. Be direct."
+
+export const turn = (conversation: SessionId, message: string) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const sessions = yield* Sessions
+      const memory = yield* Memory
+      const model = yield* LanguageModel.LanguageModel
+      const toolkit = yield* tools
+
+      // Open the next turn in this scope; closing the scope records Completed, Failed, or Interrupted.
+      const session = yield* sessions.open(conversation)
+      yield* session.append(userMessage(message))
+
+      for (let step = 1; step <= 8; step++) {
+        for (const steer of yield* takeSteers(session)) {
+          yield* session.append(userMessage(steer.input.text, { queued: steer.id }))
+        }
+
+        const history = yield* memory.context(session)
+        const prompt = Prompt.make([{ role: "system", content: SYSTEM }, ...history])
+
+        const answer = yield* modelAnswer( // [!code highlight]
+          model.streamText({
+            prompt,
+            toolkit: tools,
+            disableToolCallResolution: true, // [!code highlight]
+            toolCallValidation: "deferred", // [!code highlight]
+          }),
+          session,
+          { onText: (piece) => Effect.sync(() => process.stdout.write(piece)) },
+        )
+
+        if (answer.toolCalls.length === 0) return answer.text
+
+        for (const call of answer.toolCalls) {
+          yield* callTool(toolkit, call, session) // [!code highlight]
+        }
+      }
+
+      return "Stopped after 8 steps."
+    }),
+  )
 ```
 
-That is, genuinely, the shape of every coding agent you've used. The model can't run `grep`; it can only *ask*. So the loop's job is to keep answering — execute the request, append the result, re-send the whole conversation — until a reply arrives that asks for nothing.
+Every policy question that used to demand a plugin hook is now a line of TypeScript you can read top to bottom:
 
-But every line of the sketch hides a decision. Who executes the tools, and how many at once? `while (true)` trusts the model to terminate — would you? `push` appends, but appends *what exactly*, and who persists it? There's exactly one exit, and it belongs to the model, not to you. And nothing outside this function can see a turn happen, which means no UI, no metrics, no logs. The rest of this post is those decisions, one at a time.
+- **Why `disableToolCallResolution: true`?** Effect AI can auto-execute tools inside `streamText`, but doing so hides the call until after it finishes and aborts the stream on a bad call. Keeping tool execution in the loop lets `modelAnswer` commit the assistant's request to the journal *before* any side effect runs.
+- **Why `toolCallValidation: "deferred"`?** Models invent tool names and botch JSON schemas. Deferred validation hands the raw `tool-call` part through unvalidated so `callTool` can turn an unknown tool or invalid payload into a stored `isFailure: true` tool result the model reads on the next step.
+- **Where do steers, approvals, or step caps go?** Right where you want them. `takeSteers(session)` drains queued `"steer"` notes between steps — never between an assistant's tool call and its result. Reaching step 8 returns your program's own fallback without polluting the journal with fake assistant prose.
 
-## Buy the step, own the iteration
+## Lifting tool dependencies into the compiler
 
-The first decision is where to stop writing code. efferent sits on `@effect/ai`, whose `LanguageModel.generateText` does something stronger than a raw provider call: hand it a **toolkit** — schema-typed tool definitions whose handlers are Effects — and it resolves *one entire step*. It decodes the model's tool calls against the schemas, runs your handlers with bounded concurrency (default 4 — enough for real fan-out, bounded so a twenty-call turn doesn't stampede a rate limit), and returns a response that already contains the assistant's parts *and* the tool results.
+The hardest part of deleting a framework runtime is keeping type safety across dynamic dispatch. The model picks `call.name` at runtime — it is an untrusted `string`. In our first sketch of `callTool`, indexing into the toolkit by an unchecked name erased the Effect service requirements (`R`) that individual tools declared in `Tool.make(name, { dependencies: [...] })`. A program could forget to provide `Approval` or `Files`, compile cleanly, and blow up mid-turn when the model finally called `writeFile`.
 
-What it deliberately does not do is iterate. That part is yours, and in the new line it looks like this:
+ADR 0007 fixed that with two small types on `callTool`:
 
-```ts title="packages/engine/src/loop/loop.ts"
-type Phase = "continue" | "completed" | "step-cap" | "degenerate-loop"
+```ts title="packages/sdk/src/contracts/turn/tool-call.entity.functions.ts"
+export type ToolNeeds<Tools extends Record<string, Tool.Any>> =
+  Exclude<Tool.HandlerServices<Tools[keyof Tools]>, CurrentTurn> // [!code highlight]
 
-interface LoopState {
-  readonly messages: ReadonlyArray<AgentMessage>
-  readonly newTail: ReadonlyArray<AgentMessage> // everything the loop appended
-  readonly finalText: string
-  readonly turnIndex: number
-  readonly malformedStreak: number
-  readonly seen: ReadonlySet<string> // progress signatures seen this run
-  readonly staleTurns: number
-  readonly usage: TokenUsage
-  readonly phase: Phase // [!code highlight]
-  // trajectory vitals — annotated on the run span at the end
-  readonly toolCalls: number
-  readonly toolFailures: number
-  readonly corrections: number
-}
+export type OwnTools<Tools extends Record<string, Tool.Any>> =
+  0 extends 1 & ToolNeeds<Tools> // [!code highlight]
+    ? "callTool needs each tool's own type: a toolkit with a tool typed Tool.Any has lost what its tools declare"
+    : unknown
 
-const final = yield* Effect.iterate(initialState, {
-  while: (state) => state.phase === "continue", // [!code highlight]
-  body: step, // one turn: prompt → model call → tool fan-out → the next state
-})
+export const callTool = <Tools extends Record<string, Tool.Any>>(
+  toolkit: Toolkit.WithHandler<Tools> & OwnTools<Tools>,
+  call: ModelToolCall,
+  session: OpenSession,
+): Effect.Effect<
+  StoredEvent,
+  JournalStorageError | ListenerFailed | SessionRefused,
+  ToolNeeds<Tools>
+> => { /* ... */ }
 ```
 
-`step` is a function from state to state: take the world as it stands, make one model call, produce the next world. Every variable the naive sketch would mutate — the buffer, the counter, the break flags — is a field on one immutable value, and every exit is a value of `phase`, decided in exactly one place per turn. The payoff is the same one "errors as values" buys: state can't be half-updated, a transition is a plain value you can log and test, and reading the `LoopState` interface *is* reading the loop's complete anatomy — including three counters that exist purely so the run can testify about itself later.
+Because the model might ask for *any* tool in `toolkit`, `callTool` requires the union of what every tool in `Tools` declares, minus `CurrentTurn` — which `callTool` itself provides as a `RunningTurn` around the handler.
 
-The division of labor is worth defending in one paragraph. The per-step machinery — argument decoding, handler dispatch, running four handlers concurrently without leaking on interruption — is fiddly and completely generic; let a library own it. The iteration is the opposite: the buffer is your domain entity, the exits are product policy, the events are your observability. Whoever owns the loop owns your product's shape, which is why efferent buys the step and keeps the loop — and why the engine package imports nothing but `effect` and `@effect/ai`, a boundary the gate suite fails the build over rather than trusting to convention.
+Look closely at `OwnTools<Tools>`. If a caller widens a toolkit to `Record<string, Tool.Any>`, `ToolNeeds<Tools>` collapses to `any`. In TypeScript, `any` silently satisfies every requirement check (`0 extends 1 & T` is true for `any` and nothing else). Left unguarded, type erasure looks like zero dependencies. `OwnTools<Tools>` intercepts that collapse at the call site and turns it into a readable compile error.
 
-One assembly note before the exits, because the "conversation" framing hides it: the model remembers nothing between calls. Every turn re-sends the system prompt plus the entire mapped history, rebuilt from the buffer. The mapping (`packages/engine/src/loop/mapping.ts`) exists mostly for one subtle obligation: `providerOptions`, an opaque blob carried verbatim in both directions, which is how Gemini's `thought_signature` — a signed receipt the provider demands back on the next call — survives across turns. The framework's own response-to-prompt helper drops it; the engine maps by hand to keep it alive.
+## Cross-cutting tool policy without hooks
 
-## Exits are policy, not accident
+Once the engine was gone, one genuine gap remained: `Memory` and `Approval` had higher-order wrappers (`(inner: Layer) => Layer`), while wrapping every tool handler in a `Toolkit.WithHandler` — for workspace path confinement, per-call timeouts, or audit logging — still meant mapping over handlers by hand.
 
-The sketch had one exit and gave it to the model. The real loop decides `phase` in one expression at the bottom of every step:
+ADR 0050 added `aroundTools(wrapper)(toolkit)`:
 
-```ts title="packages/engine/src/loop/loop.ts"
-const wantsMore = outcome.finishReason === "tool-calls" && toolCalls.length > 0 // [!code highlight]
-const broke = sig !== "" && stale >= REPEAT_BREAK_AT
-const phase: Phase = broke
-  ? "degenerate-loop"
-  : !wantsMore
-    ? "completed"
-    : turnIndex >= maxSteps
-      ? "step-cap"
-      : "continue"
+```ts title="packages/sdk/src/contracts/turn/tool-call.entity.functions.ts"
+export type ToolWrapper<Tools extends Record<string, Tool.Any> = Record<string, Tool.Any>> =
+  <Name extends keyof Tools, A, E, R>(
+    run: Effect.Effect<A, E, R>,
+    call: WrappedToolCall<Tools, Name>,
+  ) => Effect.Effect<A, E, R>
+
+export const aroundTools = <Tools extends Record<string, Tool.Any>>(
+  around: ToolWrapper<Tools>,
+) => (
+  toolkit: Toolkit.WithHandler<Tools> & OwnTools<Tools>,
+): Toolkit.WithHandler<Tools> => ({ /* ... */ }) // [!code highlight]
 ```
 
-**`completed` — the model is done.** Both conjuncts of `wantsMore` are deliberate: a provider can report `'tool-calls'` while delivering a response with no decodable calls in it, and trusting the label alone would loop forever on a prompt the model has no further moves for.
+Wrappers compose outside-in around parameter decoding and handler execution together, receive `call.id` (`Option<string>`), pass unknown tool names straight through to fail normally, and preserve `OwnTools` and `ToolNeeds` without a single type cast. Services the wrapper itself needs close over where the wrapper is constructed, so the toolkit's type signature stays honest.
 
-**`step-cap` — the ceiling.** `DEFAULT_MAX_STEPS` is 100, and the doc comment calls it what it is: "a ceiling, not a target." The interesting part is the bookkeeping: a capped run is not a finished run — its last assistant text is mid-thought narration, and any caller that surfaces it as the answer is presenting an abandoned thought as a deliverable. So the run's verdict says which ending happened: `agent_end` carries `outcome: "ok" | "partial"` plus a `reason` (`completed` / `step-cap` / `degenerate-loop`), and a capped run is `partial` by construction. (smith, efferent's coding agent, runs its attempts at 100 steps and treats the cap as *pacing*: the real runaway bounds are the breaker below and a wall-clock budget, and the cap just sets how often the quality gates get to weigh in.)
+## What it costs
 
-**The give-up bound.** Three *consecutive* unparseable responses fail the run outright (`MAX_MALFORMED = 3`) — the recovery section covers the two chances before that.
+Deleting the engine is not free; it shifts three responsibilities onto the host and makes them explicit:
 
-**`degenerate-loop` — the no-progress breaker.** The newest exit, and the only one aimed at a model that's *working* but going nowhere. It gets its own section.
+- **You write the 25-line turn function.** There is no `Agent.run("fix the bug")` one-liner. Every Efferent host owns its `Effect.gen` loop, its system prompt string, and its step limit. In exchange, when you need a domain-specific exit condition two months from now, you write an `if` statement instead of filing an issue for a 31st hook.
+- **Sequential tool execution is the default.** Writing `for (const call of answer.toolCalls) yield* callTool(...)` runs calls one after another. That is deliberate: models occasionally emit duplicate call IDs in a single turn (especially across local server restarts), and [memory pairs calls with results by position](/posts/conversation-as-memory/). If you fan calls out concurrently, pairing distinct IDs and bounding workspace contention are on you.
+- **No untyped dynamic tool bags.** `OwnTools<Tools>` refuses `Tool.Any` toolkits at compile time. Progressive disclosure does not mutate a bag of `any` tools — it narrows which subset of a statically typed toolkit is offered on step $n$, [folded purely from the journal](/posts/skills-lazy-context/).
 
-Four exits, four owners: the model's choice, your cap, your patience, your progress.
-
-## The breaker: progress is a hash of results
-
-How do you tell a methodical model from one going in circles? Not by watching its arguments — by watching what the world says back. Each turn's tool results are folded into a **progress signature**:
-
-```ts title="packages/engine/src/loop/loop.ts"
-const progressSignature = (content, pollable) => {
-  const calls = responseToolCalls(content)
-  if (calls.length === 0) return ""
-  if (calls.every((c) => pollable.has(c.toolName))) return ""
-  return responseToolResults(content)
-    .filter((r) => !pollable.has(r.toolName))
-    .map((r) => `${r.toolName}:${r.ok ? "ok" : "err"}:${clip(JSON.stringify(r.result ?? null), 300)}`)
-    .sort() // a multiset: same results in a different order is still no progress
-    .join("|")
-}
-```
-
-The signature is keyed on **results, not arguments** — the design decision the whole feature hangs on. A stuck model churns its arguments endlessly: `grep foo`, then `grep "foo"`, then `grep foo\.` — three distinct calls, one identical empty result, zero progress. Hash the arguments and that looks like exploration; hash the results and it looks like what it is. A turn whose signature was already seen this run counts as stale.
-
-Two escalation stops: at three consecutive stale turns, a corrective nudge enters the conversation — "STOP repeating that call. Take a DIFFERENT concrete action toward the task…" — which costs a step and counts as a correction, like every synthetic turn. At five, the loop force-stops: phase `degenerate-loop`, outcome `partial`, and if the model never produced prose, the final text is an explicit `[stopped: repeated the same tool call with no progress — the run was looping]` — so the caller reads a loop-stop, never an answer.
-
-And one exemption keeps it honest: **pollable tools never count.** A tool designed to be polled returns unchanged results *correctly* — that's not degeneracy, that's polling. Smith exempts `todo_write`, its plan-status tool, because a status update legitimately repeats with a constant result; a scripted forge first exposed the breaker firing on that legitimate repetition.
-
-## Recovery: when the model emits garbage
-
-A production loop talks to a probabilistic text generator. Ordinary tool failures — file not found, ambiguous edit — are already data: efferent's tools declare `failureMode: "return"`, so the failure comes back as a tool result the model reads and corrects in the same run. But there's a failure zone *before* any handler: a hallucinated tool name or a wrong-shaped argument payload fails response decoding inside `generateText` itself. The loop catches that and converts it into text the model reads:
-
-```ts title="packages/engine/src/loop/loop.ts"
-if (outcome._tag === "malformed") {
-  const streak = state.malformedStreak + 1
-  if (streak >= MAX_MALFORMED) return yield* Effect.fail(outcome.err)
-  const corrective: AgentMessage = {
-    role: "user",
-    content:
-      `Your previous reply could not be parsed: ${desc}\n\n` +
-      `This usually means you called a tool that doesn't exist or used the ` +
-      `wrong argument shape. The only tools available are: ${toolNames.join(", ")}. ` +
-      `Reply again using one of those tools, or plain text if you're done.`,
-  }
-  yield* options.onTail?.([corrective]) ?? Effect.void // synthetic turns persist too // [!code highlight]
-  return {
-    ...state,
-    messages: [...state.messages, corrective],
-    newTail: [...state.newTail, corrective],
-    turnIndex: state.turnIndex + 1, // recovery can't dodge the step cap
-    malformedStreak: streak,
-    corrections: state.corrections + 1,
-  }
-}
-```
-
-Three details earn their lines. The bound is *consecutive*: the success path resets `malformedStreak` to zero, so a model that occasionally stumbles isn't punished like one that's broken. The corrective costs a step, so recovery spends from the same allowance as work. And the corrective goes through `onTail` into the persisted record — the synthetic message is part of what really happened, which is why the loop reports its own appends instead of letting callers do index arithmetic on a buffer that folds can reshape mid-run.
-
-## One event sink, three seams
-
-The engine exposes observation as one union and control through three narrow seams.
-
-Observation is a single optional `onEvent` receiving `LoopEvent`:
-
-```ts title="packages/engine/src/domain/loop-event.entity.ts"
-export type LoopEvent =
-  | { readonly type: "turn_start"; readonly turnIndex: number }
-  | { readonly type: "assistant_delta" /* streamed text — transient by design */ }
-  | { readonly type: "assistant_message" /* text, reasoning, toolCalls, usage, position */ }
-  | { readonly type: "tool_start" /* toolCallId, toolName, args */ }
-  | { readonly type: "tool_end" /* …plus ok + result */ }
-  | { readonly type: "compaction"; readonly tokens: number; readonly kept: number }
-  | { readonly type: "agent_end"; readonly outcome: "ok" | "partial"; readonly reason: string }
-```
-
-It's discriminated on `type` rather than `_tag` so a product extends the vocabulary with its own events (`type SmithEvent = LoopEvent | { type: "context_folded"; … }`), and every driver — TUI, headless printer, scripted scenario — consumes the same stream. Events observe; they cannot alter the run.
-
-The three seams that can:
-
-**`onTail` — incremental persistence.** Called with each turn's appended messages the moment they land, so a crashed session is restorable to its last completed turn — and it *returns the absolute store positions* it assigned. The ordering is deliberate: the loop persists *before* emitting the assistant event, so the event carries the message's durable position and a UI can key its blocks on it — a live-streamed block and a later re-projection of the same message reconcile instead of duplicating. Same motive behind a small pre-step: some providers (Gemini) return tool calls with no id at all, so the loop mints deterministic ones — `<turnIndex>:<toolName>:<ordinal>` — once, before the content fans out into events and persisted messages.
-
-**`compact` — within-run folding.** Consulted at turn boundaries with the buffer the next turn would send plus the finished turn's usage; returning a plan rewrites the buffer to summary-plus-kept-tail. The loop stays pure — thresholds, summarization, and store reconciliation all live in the callback (that machinery is the next post in the compaction story) — and a plan that would split a tool call from its results violates the contract and is ignored, never applied.
-
-**`pendingInput` — mid-turn steering.** Consulted at turn boundaries while the run continues: a human note typed mid-run becomes a user message the *next* model call sees, instead of feedback that arrives after the whole run. Two guarantees ride it: the injection happens *after* any fold, so a steering note can never be compacted away before the model reads it, and it persists through `onTail` like every other message.
-
-## What the run reports
-
-The counters the state has been dragging through the fold pay off at the end:
-
-```ts title="packages/engine/src/loop/loop.ts"
-yield* Effect.annotateCurrentSpan({
-  "engine.outcome": outcome, // ok | partial
-  "engine.reason": reason, // completed | step-cap | degenerate-loop
-  "engine.turns": final.turnIndex,
-  "engine.tool_calls": final.toolCalls,
-  "engine.tool_calls.failed": final.toolFailures,
-  "engine.corrections": final.corrections,
-})
-```
-
-A "completed" run with 25 turns, five failed calls, and three corrections is a low-quality success — and it's visible at a glance on the trace, without reading a transcript. The same vitals feed Prometheus counters (runs by outcome, tool calls by ok/failed, corrections by kind), so trajectory quality is a dashboard, not an anecdote.
-
-## What owning the loop costs
-
-The honest ledger, because "just write the loop yourself" glosses over what you're signing up for.
-
-**The invariants are yours now.** Providers require every assistant tool-call to be followed by its matching result — break the pairing and the API answers with a 400, not a type error. Every path that touches the buffer had to be designed around that: correctives land only at turn boundaries, minted ids keep call↔result pairing intact, and the fold contract exists so compaction can never cut between a call and its results. Nothing in the type system holds that line for you.
-
-**`maxSteps` is a blunt instrument.** It counts laps, not progress — a methodical 25-step refactor and a spiral look identical to it. The breaker is the smarter signal layered on top, and the cap stays as the dumb, reliable backstop. I'd rather have a crude bound that always fires than a clever one I have to trust.
-
-**Per-step concurrency is a constant, not a solution.** Four is a guess balancing fan-out against rate limits, caller-overridable — which is another way of saying the hard problem is deferred to whoever can see the whole system.
-
-**Streaming has a sharp edge.** Streamed turns fold back into the same settled shape the rest of the step handles (fanning `assistant_delta` events while tokens flow), but only a failure *before the first part* falls back to `generateText` — after the first part, tool handlers may already have run, and a transparent replay would run them twice. So the fallback is for the rest of the run, never a per-turn retry.
-
-Against all that: the alternative is a framework's loop, where the same invariants still exist but live in someone else's code, behind someone else's extension points, on someone else's release schedule.
-
-## The loop is the easy part — that's the point
-
-There's a whole product category built on the premise that the agent loop is hard: graph DSLs, orchestration frameworks, platforms whose pitch is *we'll run the loop for you*. After writing one, I think the premise is backwards. The loop was an afternoon. It's ~540 lines, and the decisions are the product: where the exits live, what the events expose, what persists, what the model reads when it fumbles.
-
-And here's the twist paying off. The gates that govern this codebase ban `try`, `let`, and every loop statement — and the agent loop, the thing with "loop" in its name, didn't get an exemption. It didn't need one. Rewritten as a fold, it kept every exit, every breaker, every recovery path, and *lost* the mutable state that made the old version easy to get subtly wrong. A loop was never its keyword. It's its exits, its breakers, and its manners.
-
-So my advice runs opposite the category: buy the step, own the loop. Let a library do the genuinely fiddly per-step work, and write the iteration yourself, with the exits your product needs — even if your own linter won't let you write `while (true)`. Especially then.
+An agent loop was never an engine. It was a `for` loop over a journal, a context builder, a model stream, and a toolkit — waiting to be let out of the framework.

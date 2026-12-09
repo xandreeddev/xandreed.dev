@@ -1,134 +1,154 @@
 ---
-title: 'Pay for the index, not the book: extending an agent with markdown on disk'
-description: 'Smith exposes skill names up front, loads bodies on demand, lets workspaces shadow bundled procedures, and graduates corroborated memory into the same mechanism.'
-pubDate: 2026-06-21
+title: 'Pay for the index, not the book: progressive skills folded from the journal'
+description: 'A skill in Efferent unlocks both instructions and tools through one loadSkill call — and what is unlocked is a pure fold over the conversation journal, with zero side state.'
+pubDate: 2026-11-16
 tags: [agents, ai, effect]
 series:
-  name: 'Building a coding agent'
-  order: 6
+  name: 'Architecture of an agent kernel'
+  order: 3
 ---
 
-Efferent's Smith coder recently learned how to author static gate rules. The implementation did not add TypeScript-compiler lore to the system prompt. It added one markdown file:
+Give an agent forty tool schemas and fifteen thousand tokens of domain procedures on turn one and you pay twice: first on your invoice, and then in tool-selection accuracy.
 
-```
-packages/smith/skills/gate-rule-authoring.md
-```
+Most turns in a real session touch three or four baseline tools — reading a file, searching text, answering a question. Yet the standard way teams add new capabilities to an agent is to append another five JSON Schemas to the global toolkit and another eight paragraphs of SOP rules ("when migrating SQL, always check...") to the system prompt. Every simple greeting carries the full tax, and crowding forty overlapping schemas into step one measurably degrades which tool the model picks.
 
-The profile agent sees one line saying what that skill is for. Only when it decides to write a custom rule does it load the worked examples, compiler-API patterns, failure contract, and message-writing guidance. A specialized capability entered the product without making every unrelated coding turn carry it.
+The alternative is progressive disclosure: pay for a one-line table of contents on every turn, and let the model load the chapter — **both its instructions and its tools** — only when the task actually enters that domain.
 
-That is the whole skills design: **pay for a small index every turn; pay for a body only in the turns that use it.** The implementation is intentionally not a plugin system. Skills are instructions, never executable code — markdown on disk, ordinary file ownership, no registry or network.
+The trap is *where* you keep the "unlocked" state. Put a `Set<SkillId>` on an in-memory session object and a server restart silently strips the agent's tools mid-conversation while past tool calls referencing them still sit in the prompt. Inject loaded instructions into the system prompt and you rewrite byte `0` of the prompt on every load.
 
-## The on-disk contract
+In [Efferent](https://github.com/xandreeddev/efferent) (ADR 0013), a skill stores **zero side state**. Loading a skill is an ordinary `loadSkill` tool call whose result lives in the [conversation journal](/posts/conversation-as-memory/), and which tools exist on step $n$ is a pure fold over that journal.
 
-A workspace skill lives at `.efferent/skills/<name>.md`:
+## One value over tools and skills
 
-```md
----
-name: database-migrations
-description: Create and verify this repository's forward-only SQL migrations.
----
+A skill is a plain value declared with `defineSkill({ id, summary, instructions, tools })`, and `skills(base, ...list)` binds your base toolkit and every skill into a single `SkillSet` so their names, schemas, and handlers can never drift apart:
 
-# Database migrations
+```ts title="packages/sdk/src/skills.test.ts"
+import { Effect, Layer, Schema } from "effect"
+import { Tool, Toolkit } from "effect/ai"
+import { defineSkill, skills } from "@xandreed/sdk"
 
-1. Add the next numbered migration under …
-2. Never edit a migration already released …
-3. Verify with `bun run migrate:test` …
-```
+const Convert = Tool.make("convert", {
+  description: "Convert a length from one unit to another.",
+  parameters: Schema.Struct({
+    value: Schema.Number,
+    from: Schema.Literals(["km", "mi"]),
+    to: Schema.Literals(["km", "mi"]),
+  }),
+  success: Schema.Number,
+  failure: Schema.String,
+  failureMode: "return",
+})
 
-Only `description` is required; the filename stem becomes the name when frontmatter omits it. Invalid names, missing descriptions, unreadable files, and malformed frontmatter are skipped. Optional context must not be able to brick a coding run.
+const units = defineSkill({
+  id: "units",
+  summary: "Convert a length between kilometres and miles.", // 1 line, <= 200 chars
+  instructions: "Convert with the convert tool, never in your head.\nAnswer to one decimal.",
+  tools: Toolkit.make(Convert), // [!code highlight]
+})
 
-The parser is deliberately small and forgiving rather than pretending markdown frontmatter is a typed configuration language. The strict boundary is what Smith puts into the model: a bounded name, a clipped description, and later a clipped body.
+const haiku = defineSkill({
+  id: "haiku",
+  summary: "Answer in a haiku.",
+  instructions: "Answer in three lines of five, seven and five syllables.",
+  tools: Toolkit.empty,
+})
 
-## Tier one: the index
-
-At session setup, Smith reads metadata from two places:
-
-1. the workspace's `.efferent/skills/`;
-2. the skills shipped with Smith itself.
-
-Workspace names win. That precedence is the customization mechanism: if Efferent ships a generic `gate-rule-authoring` procedure and a repository needs a narrower house version, dropping a file with the same name replaces the bundled one without forking code.
-
-```ts title="packages/smith/src/skills/skills.ts"
-export const discoverSkills = (cwd: string) =>
-  Effect.gen(function* () {
-    const workspace = yield* discoverDir(join(cwd, ".efferent/skills"))
-    const bundled = yield* discoverDir(BUNDLED_SKILLS_DIR)
-    const names = new Set(workspace.map((skill) => skill.name))
-    return [
-      ...workspace,
-      ...bundled.filter((skill) => !names.has(skill.name)), // [!code highlight]
-    ].slice(0, 20)
-  })
+const skillSet = skills(baseTools, units, haiku) // [!code highlight]
+const handlers = Layer.mergeAll(baseLive, unitsLive, skillSet.handlers)
+const SYSTEM = `Use a tool when it helps.\n\n${skillSet.catalogue}`
 ```
 
-The system prompt gets only the resulting names and descriptions:
+At module load, `skills(...)` validates every invariant up front: skill IDs must be lowercase hyphenated words (`<= 64` chars), summaries must be single lines (`<= 200` chars), duplicate skill IDs fail immediately, and no tool name may appear in two places across `base`, `loadSkill`, and the skills (`skillsProblem`).
 
-```ts title="packages/smith/src/skills/skills.ts"
-export const renderSkillsBlock = (skills: ReadonlyArray<SkillMeta>): string =>
-  skills.length === 0
-    ? ""
-    : [
-        "## Skills available (call load_skill BEFORE doing work one covers)",
-        ...skills.map((skill) => `- ${skill.name}: ${skill.description}`),
-      ].join("\n")
+Look at `skillSet.catalogue`:
+
+```text
+You have skills: instructions and tools you are not given until you load them. Before you do something a skill covers, call loadSkill with its name and follow what it returns.
+- units: Convert a length between kilometres and miles.
+- haiku: Answer in a haiku.
 ```
 
-Twenty skills cost twenty short lines, not twenty manuals. The hard cap is part of the product behavior: a directory accidentally filled with generated markdown cannot consume the entire prompt.
+Notice what the catalogue does *not* say: it never mentions which skills are currently loaded. Because the catalogue is static, the system prompt never mutates when a skill unlocks.
 
-## Tier two: one body, through one tool
+## Unlocked tools are a pure fold over `loadSkill` results
 
-`load_skill({ name })` reads the workspace copy first, then the bundled copy, and returns at most 12,000 characters. The result enters the transcript like any other tool output, at the moment of maximum relevance.
+We originally considered defining a dedicated `plugin.skills.loaded` journal event. ADR 0013 rejected it: a second record could disagree with the tool result, and the `loadSkill` tool result *already* records what happened.
 
-An unknown name returns a useful failure rather than `ENOENT`:
+`LoadSkill` is annotated `.annotate(SentWhole, true)` so [result pointers](/posts/context-management/) never clip a skill's instructions. When the model calls `loadSkill({ skill: "units" })`, `callTool` stores `{ skill: "units", instructions: "..." }` as an ordinary `conversation.tool.result`. From that moment on, `loadedOf` and `skillSet.offered` derive the active toolkit purely from the journal:
 
-```ts title="packages/smith/src/implementor/codingToolkit.ts"
-if (Option.isNone(body)) {
-  const available = yield* discoverSkills(cwd)
-  return yield* Effect.fail({
-    error: "UnknownSkill",
-    message:
-      available.length === 0
-        ? `no skill named "${params.name}" — this workspace defines no skills`
-        : `no skill named "${params.name}" — available: ${available
-            .map((skill) => skill.name)
-            .join(", ")}`, // [!code highlight]
-  })
+```ts title="packages/sdk/src/contracts/skill/skill.entity.functions.ts"
+export const loadedOf = (journal: ReadonlyArray<StoredEvent>): ReadonlyArray<SkillId> =>
+  Array.from(new Set(journal.flatMap((event) => {
+    const message = event.message
+    if (message === undefined || message._tag !== "ToolResult" || message.name !== LOAD_SKILL || message.isFailure) {
+      return []
+    }
+    return Option.match(loaded(message.result), {
+      onNone: () => [],
+      onSome: (result) => [result.skill], // [!code highlight]
+    })
+  })))
+
+export const rankOf =
+  (skills: ReadonlyArray<Skill>, loadedSkills: ReadonlyArray<SkillId>) =>
+  (tool: string): Option.Option<number> => {
+    const owner = skills.find((skill) => Object.hasOwn(skill.tools.tools, tool))
+    if (owner === undefined) return Option.some(0) // base tools + loadSkill come first
+    const at = loadedSkills.indexOf(owner.id)
+    return at === -1 ? Option.none() : Option.some(at + 1) // [!code highlight]
+  }
+```
+
+Inside [your host's loop](/posts/agent-loop-anatomy/), each step computes the offered toolkit from `session.journal` and passes the *exact same* toolkit to both `streamText` and `callTool`:
+
+```ts title="packages/sdk/src/skills.test.ts"
+for (let step = 1; step <= 5; step++) {
+  const toolkit = yield* skillSet.offered(yield* session.journal) // [!code highlight]
+  const prompt = Prompt.make([{ role: "system", content: SYSTEM }, ...(yield* memory.context(session))])
+  const answer = yield* modelAnswer(
+    model.streamText({ prompt, toolkit, disableToolCallResolution: true, toolCallValidation: "deferred" }),
+    session,
+  )
+  if (answer.toolCalls.length === 0) return answer.text
+  for (const call of answer.toolCalls) yield* callTool(toolkit, call, session)
 }
 ```
 
-The available-name roster matters because models import tool and skill vocabulary from other harnesses. Fresh local evidence beats that prior. The failure stays inside the turn, so the model can correct the name immediately.
+Watch what falls out for free:
 
-## Tier three: references stay ordinary
+- **Self-healing refusals on premature calls.** If the model guesses `convert` before loading `units` — or calls `loadSkill({ skill: "units" })` and `convert` in the *same* assistant response — `toolkit` for that step does not yet hold `convert`, so `callTool` rejects it as an unknown tool and stores the failure. If the model typos a skill name in `loadSkill`, `noSkillNamed` clips the bad name safely and replies: `No skill is named "unitz". The skills are: units, haiku.`
+- **Zero-effort persistence and branching.** Kill the worker, reload the browser, or cut a branch at turn 4 with `Sessions.fork`: `loadedOf` folds the journal and offers the exact tools unlocked up to that turn, in the exact order they were first loaded (`rankOf`), so existing tool definitions never shuffle position.
+- **Compaction resilience without re-injecting full manuals.** When `summaryMemory` eventually folds turn 2 away, `loadedOf(journal)` still sees `units` in the full journal (so `convert` stays unlocked and never disappears mid-session), while `instructionsIn(context)` notices the instructions were compacted out. Wrapping memory with `skillSet.withReloadNote(memory)` appends a single tail `hostNote` naming `units` and reminding the model it can call `loadSkill` again if it needs to re-read the rules:
 
-A skill can point to source files, templates, or longer reference documents. Smith does not recursively inject them. The model uses its ordinary read tools if the loaded procedure says they are relevant.
+```ts title="packages/sdk/src/plugins/skills/skills.adapter.ts"
+export const LoadSkill = Tool.make(LOAD_SKILL, {
+  description:
+    "Load a skill: returns the skill's instructions, and from your next step its tools are yours to call. " +
+    "Load a skill before you do what it covers. Loading one again returns its instructions again.",
+  parameters: Schema.Struct({ skill: Schema.String.annotate({ description: "The skill's name." }) }),
+  success: LoadedSkill,
+  failure: Schema.String,
+  failureMode: "return",
+}).annotate(SentWhole, true) // [!code highlight]
 
-That third tier prevents a subtle failure of “lazy” systems: loading a 1,000-token skill that automatically expands a 20,000-token references directory is eager loading with an extra step. The skill body is an index too. Each deeper read has to be earned by the current task.
-
-This also keeps authority legible. The skill tells the coder *how* the repository works; the referenced file remains the source of truth for *what* it currently says. Copying a config or template into the skill would create a prose replica that drifts silently.
-
-## A skill can be learned, but not from one anecdote
-
-The current Smith line also writes `learned-<topic>.md` skills from its workspace memory ledger. That sounds like self-modification until you look at the threshold.
-
-A finished forge run produces candidate memories: a local convention, a build quirk, a dependency fact, a gotcha. Later independent runs can corroborate, update, or invalidate them. Only records that cross the corroboration bar are projected into learned skill files. The generated file even says where it came from:
-
-```md
-<!-- AUTO-DISTILLED from .efferent/memory/ledger.jsonl —
-     rewritten every run. Curate the ledger, not this file. -->
+// Inside skills(base, ...list):
+withReloadNote: (below) =>
+  Layer.effect(Memory, Effect.map(Memory, (memory) => Memory.of({
+    context: Effect.fnUntraced(function* (session) {
+      const context = yield* memory.context(session)
+      const held = instructionsIn(context)
+      const gone = loadedOf(yield* session.journal).filter((id) => known(id) && !held.includes(id)) // [!code highlight]
+      return gone.length === 0 ? context : [...context, { role: "user" as const, content: reloadNote(gone) }]
+    }),
+  }))).pipe(Layer.provide(below))
 ```
 
-The projection is disposable; the append-only ledger is the evidence. This is the same separation the rest of Efferent uses: observations accumulate in one durable form, while the prompt-facing view can be rebuilt. A single weird session does not become permanent doctrine merely because a model summarized it confidently.
+- **Full compile-time dependency checking (`OwnSkills`).** Even though `convert` is hidden on step 1, `Offered<Tools>` preserves the static union of every tool in `SkillTools<Base, Skills>`. Forget to provide a service that `Convert` declares in `dependencies` — or widen a skill to an erased `Skill` type (`OwnSkills`) — and your program refuses to compile before step 1 ever runs.
 
-## Bundled know-how without built-in policy
+## What it costs
 
-`gate-rule-authoring` shows why the workspace/bundled split is useful. Efferent can ship mechanism knowledge — the plain `IdiomRule` shape, AST traversal patterns, the fail-closed contract — while the profile decides which actual rules this repository arms. The skill teaches how to write a rule; it does not smuggle a style opinion into every project.
+Progressive disclosure trades three explicit costs against the permanent token tax of a monolithic toolkit:
 
-The latest profile flow relies on exactly that distinction. The profile agent explores the repository, proposes packs and custom gates, dry-runs their blast radius, and loads the authoring skill only if the repository needs a rule the shipped packs do not contain. Capability is bundled. Policy remains project-owned.
-
-## What markdown cannot guarantee
-
-Skills have no compiler. Rename a command and the old invocation can survive in prose until a real run fails. A 12,000-character cap can cut the section that mattered. The model can see a matching description and still neglect to load it. Shadowing can replace a good bundled procedure with a stale local one.
-
-Those are real costs, but they are visible ones: files can be reviewed, generated skills name their source ledger, workspace overrides are ordinary diffs, and the index bounds the permanent tax. The alternative — one giant system prompt containing every procedure — also drifts, while charging every call for the privilege.
-
-The useful mental model is not “install a skill.” It is a three-level context tree: metadata now, instructions when selected, references when needed. Markdown is merely the storage format. Progressive disclosure is the feature.
+- **One prompt-cache miss each time a tool-bearing skill first unlocks.** Anthropic and OpenAI place tool definitions at the very start of the cached prompt prefix (`[tools, system, messages]`). Adding `convert` to `offered(journal)` after `loadSkill` mutates the tool prefix once, causing a single cache miss on the step immediately following the load (every subsequent step hits the new prefix, and `rankOf` appends newly unlocked tools after existing ones). Instructions-only skills (`tools: Toolkit.empty`, like `haiku`) add zero tools and cause **zero** cache misses.
+- **One extra round-trip on first use.** Unlocking a domain costs one `loadSkill` step before the model can invoke the domain's tools. Put tools the agent uses on 80% of turns in `base`; put specialized workflows in skills.
+- **Skills only grow within a session, and dependencies wire up front.** Nothing unloads a skill inside one conversation (removing a tool schema mid-session would bust the prompt cache again and orphan earlier tool-call parts in history), and every skill's Effect `Layer` dependencies must be provided when the program starts, whether or not a given conversation ever loads it.

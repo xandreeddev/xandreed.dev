@@ -1,165 +1,160 @@
 ---
-title: 'Retry is not a policy'
-description: 'Efferent retries only failures that can move, refuses multi-hour Retry-After sleeps, rejects empty 200s, and stops replaying a stream the moment content escapes.'
-pubDate: 2026-07-03
+title: 'Retry is not a policy: execution plans, cut answers, and pre-call cost holds'
+description: 'Retries belong in an Effect ExecutionPlan before the first token streams, cut streams belong in the journal, and every call reserves its worst-case dollar cost before leaving the process.'
+pubDate: 2026-11-21
 tags: [agents, effect, ai]
 series:
-  name: 'Building a coding agent'
-  order: 8
+  name: 'Building on an agent kernel'
+  order: 2
 ---
 
-One provider told an Efferent run to retry after `48489` seconds — thirteen and a half hours, the distance to its midnight quota reset.
+Slapping `Effect.retry(Schedule.exponential("1 second"))` onto an LLM stream produces two production disasters within a week.
 
-A generic exponential retry policy would either ignore that instruction and hammer the same wall, or honor it and park the agent until tomorrow. Both are mechanically faithful and operationally absurd.
+First: Anthropic streams 180 words of an answer to the user's terminal via `onText`, then emits a mid-stream `529 Overloaded` error part. Your retry policy fires, calls the model from scratch, and begins streaming a *brand-new* first sentence directly after the half-sentence already printed on the user's screen. If a fallback provider takes over, two different models end up stitched into one transcript without warning.
 
-“Has retries” is not a resilience property. The policy lives in the classification, the timeout boundary, and — once tokens stream — the point after which replay becomes more dangerous than failure.
+Second: an evaluation suite or sub-agent fan-out launches ten workers concurrently under a `$5.00` run budget. Each worker checks `spentSoFar < 5.00` before calling the model. At `t = 0`, `spentSoFar` is `$0.00`, so all ten workers pass the gate, send `$0.80` requests in parallel, and settle the run at `$8.00` — sixty percent past the hard cap.
 
-## The current taxonomy is deliberately small
+In [Efferent](https://github.com/xandreeddev/efferent), model resilience and spend enforcement are separated into two sharp primitives: **`planned(plan)`** over Effect 4's `ExecutionPlan` (ADR 0015), and **pre-call worst-case holds** on `@xandreed/core`'s `ModelSpend` ledger (ADRs 0020, 0026, 0032).
 
-The previous runtime grew a five-class forensic taxonomy. The current line ports only the distinction its behavior actually uses:
+## Classifying failures and composing fallbacks with `ExecutionPlan`
 
-```ts title="packages/providers/src/llm/retry.ts"
-export type ErrorClass = "transient" | "permanent"
-```
+Not every `AiError` deserves a second attempt. Efferent's `retryable(error)` (`AiError.isAiError(error) && error.isRetryable`) separates transient transport and capacity faults — `RateLimitError` (429), `InternalProviderError` (5xx, 529), `408` request timeouts, lost connections, and response/idle stream timeouts — from terminal refusals: `AuthenticationError` (401/403), `QuotaExhaustedError` (402), `ContentPolicyError`, `InvalidRequestError`, and local spend-cap refusals (`isSpendRefusal`).
 
-**Transient** means the same request may succeed soon: a short 429, a 5xx, a transport failure, a timeout, or an HTTP 200 carrying no usable content. **Permanent** means retrying the same call unchanged cannot help: ordinary 4xx responses, malformed output, and long quota resets.
+Instead of baking a bespoke router and retry loop into a framework plugin, hosts declare retries and cross-provider fallbacks as an ordinary Effect 4.0.7 `ExecutionPlan`:
 
-Anything unfamiliar defaults to permanent. That bias is important. A false transient classification multiplies traffic and latency; a false permanent classification surfaces one error to a human. The safer unknown is the one that stops.
+```ts title="packages/sdk/src/planned.test.ts"
+import { ExecutionPlan, Schedule } from "effect"
+import { LanguageModel } from "effect/ai"
+import { modelAnswer, planned, retryable } from "@xandreed/sdk"
 
-```ts title="packages/providers/src/llm/retry.ts"
-export const classifyLlmError = (error: unknown): ErrorClass => {
-  const e = error as ProviderError | null
-  if (e === null || typeof e !== "object") return "permanent"
+const plan = ExecutionPlan.make(
+  {
+    provide: primarySonnetLayer, // Layer<LanguageModel, never, ModelSpend>
+    attempts: 3,
+    schedule: Schedule.exponential("500 millis"),
+    while: retryable, // [!code highlight]
+  },
+  {
+    provide: fallbackOpenAiCompatibleLayer,
+    attempts: 2,
+    schedule: Schedule.spaced("1 second"),
+    while: retryable,
+  },
+)
 
-  if (e._tag === "HttpResponseError") {
-    const status = e.response?.status ?? 0
-    if (status === 429) {
-      const wait = retryAfterMillis(e.response?.headers)
-      return wait !== undefined && wait > 60_000
-        ? "permanent" // quota wall, not a blip // [!code highlight]
-        : "transient"
-    }
-    return status >= 500 ? "transient" : "permanent"
-  }
-
-  return e._tag === "UnknownError" || e._tag === "HttpRequestError"
-    ? "transient"
-    : "permanent"
-}
-```
-
-The one-minute ceiling does not mean Efferent sleeps exactly as long as a short `Retry-After`; the fast schedule remains its own 1s → 2s → 4s exponential series with jitter. The header is used to recognize a quota wall, not to let an upstream choose how long a local fiber disappears.
-
-## Bound the request before retrying it
-
-Official provider clients do not all impose a request timeout. Efferent wraps every settled call in a five-minute Effect timeout, then applies three transient-only retries:
-
-```ts title="packages/providers/src/llm/retry.ts"
-effect.pipe(
-  Effect.timeoutFail({
-    duration: Duration.millis(300_000),
-    onTimeout: () => timeoutError(label, "generateText", 300_000),
-  }),
-  Effect.retry({
-    schedule: fastRetries,
-    while: (error) => classifyLlmError(error) === "transient",
-  }),
+const answer = yield* modelAnswer(
+  LanguageModel.streamText({
+    prompt,
+    toolkit,
+    disableToolCallResolution: true,
+    toolCallValidation: "deferred",
+  }).pipe(planned(plan)), // [!code highlight]
+  session,
+  { onText },
 )
 ```
 
-Five minutes looks indulgent until the transport is non-streaming and the gateway's model spends two minutes reasoning before returning its first body byte. A 120-second timeout classified healthy slow inference as failure and retried it into the same load. Timeout values describe the transport you actually use, not a universal notion of patience.
+Notice what happens to the Effect requirements type (`R`): because `plan` provides `LanguageModel` at every step, `planned(plan)` eliminates `LanguageModel` from the stream's requirements. Forget to provide a model in a step and the call refuses to compile. And while attempts run, `planned` publishes live `plugin.model.attempt` trace events on `CurrentTurn` and attaches `model.attempt` OTLP span events (`efferent.attempt`, `efferent.plan.step`, `efferent.outcome`) without cluttering the durable journal with transient 429 noise.
 
-## A successful HTTP response can still be a failed turn
+## Once a single piece streams, an answer is never replayed
 
-The nastiest provider failure in an agent loop is HTTP 200 with no text, reasoning, or tool call. If accepted, the loop reads “no tool calls” as completion and ends mid-task. Nothing throws; the agent simply fake-finishes.
+Why couldn't we just use `Stream.withExecutionPlan` and Effect's built-in `preventFallbackOnPartialStream`? Two reasons we caught in tests:
 
-Efferent rejects empty content before it reaches loop policy:
+1. Providers emit non-content metadata parts (`response-metadata` with the model ID) at the start of a stream *before* generating any text. Counting metadata as output blocks fallback when a provider opens a stream and immediately fails.
+2. Provider SDKs often deliver mid-stream overloads as an `{ type: "error", error }` stream part rather than a stream-channel failure — and `preventFallbackOnPartialStream` does not stop the *same* plan step from retrying after streaming a word.
 
-```ts title="packages/providers/src/llm/retry.ts"
-export const rejectEmptyResponse = (label: string) =>
-  <A extends { readonly content: ReadonlyArray<unknown> }, E, R>(effect: Effect.Effect<A, E, R>) =>
-    effect.pipe(
-      Effect.filterOrFail(
-        (response) => response.content.some(isContentPart),
-        () => emptyError(label, "generateText"), // [!code highlight]
+`planned(plan)` wraps every attempt in `onePass`, which buffers pre-content metadata until the first `text-delta` or `tool-call` arrives:
+
+```ts title="packages/sdk/src/contracts/turn/planned.entity.functions.ts"
+const isContent = (part: { readonly type: string }): boolean =>
+  part.type === "text-delta" || part.type === "tool-call"
+
+const onePass = <A extends { readonly type: string }, E, R>(
+  stream: Stream.Stream<A, E, R>,
+): Stream.Stream<A, E | ModelAnswerFailed, R> =>
+  Stream.suspend(() => {
+    const held: Array<A> = []
+    let open = false
+    return stream.pipe(
+      Stream.flatMap((part): Stream.Stream<A, ModelAnswerFailed> => {
+        if (part.type === "error") {
+          const error = Predicate.hasProperty(part, "error") ? part.error : part
+          return open
+            ? Stream.die(new Cut(new AnswerCut({ message: wordsOf(error), cause: error }))) // [!code highlight]
+            : Stream.fail(new ModelAnswerFailed({ message: wordsOf(error), cause: error })) // [!code highlight]
+        }
+        if (open) return Stream.succeed(part)
+        if (!isContent(part)) {
+          held.push(part)
+          return Stream.empty
+        }
+        open = true // [!code highlight]
+        return Stream.fromIterable([...held.splice(0), part])
+      }),
+      Stream.concat(Stream.suspend(() => Stream.fromIterable(held.splice(0)))),
+      Stream.catch((error) =>
+        open ? Stream.die(new Cut(new AnswerCut({ message: wordsOf(error), cause: error }))) : Stream.fail(error),
       ),
     )
+  })
 ```
 
-The synthesized error is transient because an empty body usually reflects a flaky provider or compatibility gateway, not a bad conversation. This is an example of classification by consequence rather than status code: a technically successful response is operationally retryable failure.
+Before `open` flips to `true`, nothing has been shown to the user: held metadata is discarded on failure, stream error parts become `ModelAnswerFailed` so the `ExecutionPlan` advances cleanly, and retries or fallbacks take over transparently.
 
-## Streams change what retry means
+The instant one `text-delta` or `tool-call` leaves `onePass`, `open` becomes `true`. Any failure after that wraps an `AnswerCut` inside a module-private `Cut` defect — which `ExecutionPlan` never retries and never falls back from — and `planned` unpacks `Cut` at the outer edge back into a typed `AnswerCut` failure. `modelAnswer` refuses to store a half-answer as whole, and the turn's scope closes by recording `Failed` (`AnswerCut: ...`) in `core.session.turn.ended`.
 
-A settled call is all-or-nothing. If it fails, no response has reached the consumer, so replay is safe.
+## Pre-call worst-case holds on `ModelSpend`
 
-A stream is not. Once one text delta or tool call has flowed into the loop and UI, restarting the request can duplicate prose, tool calls, or both. The stream retry schedule therefore consults a `Ref`:
+To make a dollar budget hold under concurrency, you have to treat LLM calls the way a debit card treats a gas pump: **reserve the worst-case charge before opening the valve, then settle at the actual meter reading when the nozzle clicks off.**
 
-```ts title="packages/providers/src/llm/retry.ts"
-const contentSeen = yield* Ref.make(false)
+In `@xandreed/sdk/node`, `openAiCompatibleModel`, `anthropicModel`, and `openAiCompatibleEmbedder` all have `ModelSpend` in their `Layer` requirements (`Layer<LanguageModel, never, ModelSpend>`). You cannot compile a provider stack without wiring a ledger (`modelSpendMemory` from `@xandreed/core`, or a shared database ledger passing `modelSpendConformance`).
 
-return stream.pipe(
-  Stream.mapEffect((part) =>
-    isContentPartEncoded(part)
-      ? Ref.set(contentSeen, true).pipe(Effect.as(part))
-      : Effect.succeed(part),
-  ),
-  Stream.retry(
-    fastRetries.pipe(
-      Schedule.whileInputEffect((error) =>
-        Ref.get(contentSeen).pipe(
-          Effect.map(
-            (seen) => !seen && classifyLlmError(error) === "transient", // [!code highlight]
-          ),
-        ),
-      ),
-    ),
+Before a single HTTP byte leaves the process, `chargeOf` computes the request's upper bound from the serialized body bytes and the mandatory output token bound (`maxOutputTokens` or `price.maxOutput`), and `holdIn` acquires the reservation inside an uninterruptible `Effect.acquireRelease`:
+
+```ts title="packages/sdk/src/node/model-spend/model-spend.entity.functions.ts"
+export const worstCaseOf = (price: ModelPrice, inputTokens: number, outputTokens: number): number =>
+  (inputTokens * Math.max(price.input, price.cacheRead ?? price.input, price.cacheWrite ?? price.input) +
+    outputTokens * price.output) / 1_000_000 // [!code highlight]
+
+export const settlementOf = (charge: Charge, reported: Option.Option<Reported>, reach: Reach): Option.Option<number> =>
+  Option.match(reported, {
+    onSome: (usage) => Option.some(usage.billed ?? (charge._tag === "Held" ? costOf(usage, charge.price) : 0)),
+    onNone: () => (reach === "Sent" ? Option.some(heldBy(charge)) : Option.none()), // [!code highlight]
+  })
+```
+
+Inside `charge.adapter.ts`, the reservation and its settlement are paired inside one `Effect.acquireRelease` tied to the stream's `Scope`, so fiber interruption can never leak an open hold:
+
+```ts title="packages/sdk/src/node/model-spend/charge.adapter.ts"
+yield* Effect.acquireRelease(
+  charging.spend
+    .reserve({ amount: heldBy(charge), caps: charging.options.caps ?? {} }) // [!code highlight]
+    .pipe(Effect.mapError(refusedBy(charging, method))),
+  (hold, exit) => Effect.all([Ref.get(reported), Ref.get(reach)], { concurrency: 1 }).pipe(
+    Effect.flatMap(([usage, at]) => Effect.andThen(
+      counted(charging, callOutcomeOf(exit, at), usage),
+      Option.match(settlementOf(charge, usage, at), {
+        onSome: (cost) => charging.spend.settle(hold, cost), // [!code highlight]
+        onNone: () => charging.spend.release(hold), // [!code highlight]
+      }),
+    )),
+    Effect.ignore({ log: "Warn", message: "a model call's spend hold could not be closed in the ledger" }),
   ),
 )
 ```
 
-Before first content, retry still means “try to connect and begin.” After first content, retry means “replay visible output,” so the same transient failure becomes final. The error class did not change; the safety of the verb did.
+Look at how `settlementOf` and the HTTP transport (`reaching`) close the hold when the stream scope exits — even on fiber interruption:
 
-That is why “retry transient errors” is incomplete advice. You also need to know whether the operation is still replayable.
+- **Provider reported usage or gateway cost (`usage.billed`):** settle at the exact dollar cost, pricing `input`, `cacheRead`, `cacheWrite`, and `output` tokens separately and annotating `efferent.model.cost` and `efferent.cost.basis` (`"billed"` or `"usage"`) onto the call's OTLP span.
+- **Socket never connected (`Unsent`: `ECONNREFUSED`, `ENOTFOUND`) or provider returned HTTP 4xx (`Refused`, except `408`):** *release* the hold (`Option.none()`). No tokens were generated and nothing was billed — crucial when an `ExecutionPlan` hits three `429` rate limits in a row, which would otherwise burn three full worst-case holds on free refusals!
+- **Request left the socket (`Sent`) and dropped mid-stream or timed out with no usage report:** settle conservatively at the full held amount (`basis: "held"`), because the upstream provider may still bill the generated tokens.
 
-## Stream timeouts are per idle gap
+If `settled + reserved + worstCase` would cross `caps.total`, `ModelSpend.reserve` rejects with `ModelSpendExceeded` *before* `fetch` runs. The provider wraps it in a non-retryable `AiError` (`isSpendRefusal(error)`), the `ExecutionPlan` halts immediately, and `@xandreed/evals` stops scheduling remaining trials without overshooting the budget by a cent.
 
-The settled path times the whole request. The streaming path times each wait for the next part. A healthy ten-minute response should not fail merely because it is long; a stream that stops emitting for five minutes should.
+## What it costs
 
-`Stream.timeoutFail` resets as parts flow, bounding both time-to-first-part and mid-stream silence. The same duration has different semantics because the observable progress signal differs.
+Strict execution plans and pre-call holds demand three real compromises:
 
-The empty-response guard also changes shape for streams. The finish part is withheld until at least one content part has appeared. A finish-without-content becomes the same transient empty error, and because no content escaped, the schedule may replay safely.
-
-## One configured fallback rung
-
-After the primary exhausts its fast retries, the router may try one different human-configured `fallbackModel` — but only for a transient error:
-
-```ts title="packages/providers/src/llm/router.ts"
-Option.filter(
-  fallback,
-  (candidate) =>
-    formatModelSelection(candidate) !== formatModelSelection(primary) &&
-    classifyLlmError(error) === "transient",
-)
-```
-
-Permanent failures pass through. An invalid request is likely invalid on the fallback too; a decode defect belongs to the conversation; an auth error needs a human. The router also refuses an identical fallback, preventing a typo from buying a doomed extra call.
-
-The rung is intentionally one level deep. There is no fallback-of-fallback search and no agent-selected emergency model. If both configured choices fail, the error surfaces.
-
-Fallback remains observable: provider spans and request metrics label the resolved model and whether the call was the fallback attempt. The finish part is also stamped with the actual model so the persisted conversation can answer who produced a message without consulting telemetry.
-
-## The policy is the boundary
-
-The costs are honest. Regex and status-based classification will trail provider behavior. A permanent default can surface an outage another retry might have survived. A fallback provider starts with a cold prompt cache. After streamed content begins, a momentary socket failure ends a turn that might have recovered if output buffering had delayed visibility.
-
-Those are preferable to the hidden alternatives: thirteen-hour fibers, duplicate tool calls, fake-completed turns, and retry storms against invalid requests.
-
-The useful review checklist is therefore not “how many retries?” It is:
-
-- What observations make a failure transient here?
-- What is the maximum time one attempt may occupy?
-- Has any irreversible or externally visible output escaped?
-- What counts as success beyond the status code?
-- Who chose the fallback, and how many rungs may run?
-
-Retry is the final verb. The engineering is everything that decides whether that verb is still safe.
+- **Worst-case holds temporarily over-reserve budget under high concurrency.** Counting `bytesPerToken = 1` (safe for any UTF-8 tokenizer) plus 100% of `maxOutputTokens` means a call that ultimately costs `$0.03` might hold `$0.25` while in flight. Running twenty trials in parallel against a tight `$2.00` cap can reject trial 9 while settled spend is still `$0.40` — unless you set realistic `maxOutputTokens` and `bytesPerToken` (e.g., `3` for English prose/code) on `SpendOptions`.
+- **`AnswerCut` fails the turn instead of auto-stitching.** Refusing to retry after token 1 means a dropped TCP connection halfway through an essay terminates the turn as `Failed`. The user or host decides explicitly whether to start a new turn, rather than receiving silently duplicated text.
+- **Fixed schedules ignore pathological `Retry-After` headers by default.** Early in Efferent's life, a gateway returned `Retry-After: 48489` — thirteen and a half hours until midnight UTC — putting a worker fiber to sleep overnight. `ExecutionPlan` steps wait exclusively on the host's bounded `Schedule` unless you explicitly inspect the error yourself.

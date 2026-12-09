@@ -1,133 +1,141 @@
 ---
 title: 'Error messages are prompt engineering now'
-description: 'In Efferent, tool failures correct the current turn and gate findings brief the next attempt. The placement, shape, and recovery verb matter more than the exception text.'
-pubDate: 2026-06-15
+description: 'When the reader of a failure is an LLM mid-turn, wording is part of your runtime contract — from oversized JSON tool calls cut at max_output_tokens to test-pinned model text inventories.'
+pubDate: 2026-12-06
 tags: [agents, ai, effect]
 series:
-  name: 'Building a coding agent'
-  order: 2
+  name: 'Building on an agent kernel'
+  order: 1
 ---
 
-At 110k tokens of context, an Efferent coding run called `write_file` five times with an empty body.
+During an evaluation run before Efferent `0.26.0`, an agent tried to write a large generated module in a single `writeFile` call and hit the provider's `max_output_tokens` ceiling halfway through the JSON arguments.
 
-The model was not asking to blank the file. Its output had collapsed: it still knew a write was required, still produced the right path, and could no longer sustain the payload. A normal filesystem API would have obeyed and destroyed the file. A normal exception would have ended the turn with “invalid input.” Neither response tells the actual user — the model — what to do next.
+On the OpenAI-compatible wire, a truncated tool call's `arguments` buffer arrives as a raw, unclosed JSON string — 14,200 characters ending mid-line. When that string reached Effect AI's parameter decoder, schema validation did its job and returned a generic parse failure: *expected an object, got a string*.
 
-The handler now refuses the write as data:
+Watch what the model did next. Because `"Expected object"` says nothing about *truncation*, the model concluded it had formatted the call poorly, regenerated the exact same 14,200-character `writeFile` call from scratch, hit `max_output_tokens` at the exact same token, received `"Expected object"` again, and burned every remaining step of the turn in an identical loop.
 
-```ts title="packages/smith/src/implementor/codingToolkit.ts"
-if (params.content.length === 0) {
-  return yield* Effect.fail({
-    error: "EmptyContent",
-    message:
-      `refusing to write an EMPTY ${params.path} — provide the full file body ` +
-      `(use edit_file to blank a file intentionally)`, // [!code highlight]
-  })
-}
-```
+Traditional error messages are written for a human engineer sitting next to a stack trace. In an agent loop, **the primary reader of a tool failure is a language model mid-turn**, using your words to decide its very next action — and every character of those words also sits inside your provider's cached prompt prefix. Wording is no longer UI polish. It is a runtime contract.
 
-That string does three jobs in one line: says what was observed, refuses the dangerous interpretation, and names a safe next move. On the next model step the coder either supplies the body or uses the explicit blanking route. The turn heals itself.
+## Teaching `callTool` why arguments aren't an object
 
-This post is about that feedback path and its larger sibling. Efferent has two audiences for failure: the model still inside a turn, and the coder starting another forge attempt. Both need failures as data, but they need different placement and density.
+In `0.26.0`, we intercepted raw string tool arguments inside `callTool` *before* Effect AI's toolkit decoder — or any `aroundTools` wrapper — ever sees the call:
 
-## Tool failure is part of the transcript
-
-Every Smith tool declares the same failure schema:
-
-```ts title="packages/engine/src/domain/failure.entity.ts"
-export const Failure = Schema.Struct({
-  error: Schema.String,
-  message: Schema.String,
+```ts title="packages/sdk/src/contracts/turn/tool-call.entity.functions.ts"
+export const incompleteArguments = (tool: string, length: number): ArgumentsRefused => ({
+  error: "IncompleteArguments",
+  message:
+    `The call to ${tool} arrived incomplete, so it did not run: its arguments stop after ${length} characters, ` +
+    `before they are whole JSON. They were most likely cut off because the call was larger than one answer's ` +
+    `output allows. Send the work in smaller calls.`, // [!code highlight]
 })
-```
 
-And every tool opts into `failureMode: "return"`:
-
-```ts title="packages/smith/src/implementor/codingToolkit.ts"
-export const EditFile = Tool.make("edit_file", {
-  // parameters, success, …
-  failure: Failure,
-  failureMode: "return", // [!code highlight]
+export const argumentsNotAnObject = (tool: string): ArgumentsRefused => ({
+  error: "ArgumentsNotAnObject",
+  message:
+    `The call to ${tool} did not run: its arguments are whole JSON, but not a JSON object. ` +
+    `Call ${tool} again with its arguments as one JSON object.`,
 })
+
+export const refusedArguments = (tool: string, params: unknown): Option.Option<ArgumentsRefused> =>
+  Predicate.isString(params)
+    ? Option.some(Option.match(Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Json))(params), { // [!code highlight]
+        onNone: () => incompleteArguments(tool, params.length),
+        onSome: () => argumentsNotAnObject(tool),
+      }))
+    : Option.none()
 ```
 
-That flag changes control flow. A handler failure becomes the result paired with the model's tool call; it does not tear down `generateText`, leave an unanswered call id, or abort the user turn. The loop appends it and asks the model for the next move with the failure at the freshest end of context.
+Two lines of diagnosis completely change the trajectory of the turn:
 
-The important distinction is between a failed **operation** and a failed **harness**. “Your exact text occurs three times” is an operation failure the model can correct. “The conversation store cannot append” is infrastructure death; another prompt cannot repair it. Returning both through the same friendly channel would teach the model to retry conditions it cannot move.
+1. If `params` came off the wire as a `string` and fails `Schema.fromJsonString(Schema.Json)`, the stream stopped mid-JSON (`IncompleteArguments`). Naming the character count, the probable cause (*larger than one answer's output allows*), and the concrete recovery move (*Send the work in smaller calls*) causes the model on step $n+1$ to break the write into smaller `writeFile` / `editFile` calls immediately.
+2. If `params` parses as valid JSON (say `"hello"` or `[1, 2]`), it wasn't truncated — the model sent a non-object (`ArgumentsNotAnObject`), and the message tells it to wrap the arguments in one JSON object.
+3. Only if the tool name is actually registered on the toolkit (`Object.hasOwn(toolkit.tools, call.name)`) does `refusedArguments` run; a hallucinated tool name still falls through to the unknown-tool path so we never leak recovery advice for a tool that doesn't exist.
 
-## Recovery verbs beat diagnoses
+## What returns as data vs what ends the turn
 
-Smith's edit handler is a small catalogue of useful failure writing:
+Not every failure belongs in the model's hands. Look at how `callTool` separates tool-level outcomes from journal and infrastructure faults:
 
-```ts title="packages/smith/src/implementor/codingToolkit.ts"
-if (count === 0) {
-  return Effect.fail({
-    error: "EditFailed",
-    message:
-      `oldText not found in ${params.path} — re-read the file; ` +
-      `the text must match exactly (whitespace included)`,
-  })
+```ts title="packages/sdk/src/contracts/turn/tool-call.entity.functions.ts"
+const known = Object.hasOwn(toolkit.tools, call.name)
+const refused = known ? refusedArguments(call.name, call.params) : Option.none()
+
+return Option.match(refused, {
+  onSome: (failure) => Effect.succeed(ran(failure, true)), // [!code highlight]
+  onNone: () => handled<Tools>(toolkit, call).pipe(
+    Effect.flatMap(Stream.runLast),
+    Effect.map(Option.match({
+      onNone: () => ran(null, false),
+      onSome: (last) => ran(last.encodedResult, last.isFailure),
+    })),
+    Effect.catch((error) => Effect.succeed(ran(failureText(error), true))), // [!code highlight]
+    Effect.catchDefect((defect) => Effect.succeed(ran(failureText(defect), true))), // [!code highlight]
+  ),
+}).pipe(
+  Effect.provideService(CurrentTurn, runningTurn(session)),
+  Effect.tap(({ failed }) => Effect.andThen(
+    Effect.annotateCurrentSpan(OUTCOME_ATTRIBUTE, failed ? "failed" : "succeeded"),
+    countTool(known ? Option.some(call.name) : Option.none(), failed),
+  )),
+  Effect.flatMap(({ draft }) => session.append(draft)), // JournalStorageError still fails the turn!
+)
+```
+
+Notice where the `Effect.catch` boundary stops:
+
+- **Recoverable tool failures and handler defects return to the model.** Every stock tool in `@xandreed/sdk` declares `failureMode: "return"`, and `callTool` catches typed failures, schema mismatches, *and* unexpected handler defects (`Effect.catchDefect`), storing them as `conversation.tool.result` with `isFailure: true`. Every message obeys three rules from our `write-model-text` discipline:
+  - **Say what failed and name the call that fixes it.** When a concurrent edit changes a file mid-read, `fileChanged` answers: `<path> was changed by someone else while it was being edited, so nothing was written. Call readFile and edit it again.` When a human denies permission (ADR 0012), `APPROVAL_REFUSED` answers: `The user did not approve this action, so it was not done. Do not try it again unless the user asks for it.`
+  - **Never leak stacks, host paths, or raw `_tag` enums.** Interpolating `${error._tag}` or `Cause.pretty` dumps internal class names and filesystem paths into the prompt. Reasons map through exhaustive `Record<Reason, string>` tables so adding a new failure variant fails TypeScript compilation until someone writes plain English for it.
+  - **Clip and frame untrusted echoes.** When repeating back a bad path, skill name, or task output that came from the model or shell, bound it with `clipTo(text, max)` and wrap untrusted payloads in `framed(tag, text)` + `hostNote(...)`:
+
+```ts title="packages/sdk/src/contracts/memory/memory.entity.functions.ts"
+export const clippedMarker = (dropped: number): string => `[… ${dropped} characters clipped]`
+
+export const clipTo = (text: string, max: number): string => {
+  if (text.length <= max) return text
+  const room = max - clippedMarker(text.length).length - 1
+  if (room <= 0) return text.slice(0, wholeEnd(text, Math.max(0, max)))
+  const end = wholeEnd(text, room) // never splits a UTF-16 surrogate pair
+  return `${text.slice(0, end)}\n${clippedMarker(text.length - end)}` // [!code highlight]
 }
-if (count > 1) {
-  return Effect.fail({
-    error: "EditFailed",
-    message:
-      `oldText matches ${count} times in ${params.path} — ` +
-      `include more surrounding context to make it unique`, // [!code highlight]
-  })
+```
+
+- **Infrastructure and journal faults fail the turn.** Notice `session.append(draft)` sits *outside* `Effect.catch`. If Postgres fails with `JournalStorageError`, if `Memory` fails with `OverBudget`, or if a provider drops a stream mid-answer ([`AnswerCut`](/posts/provider-defect-taxonomy/)), `callTool` and `modelAnswer` do *not* hand the error to the LLM. The model cannot fix a dead database socket, and continuing with an unstored tool result would desynchronize the journal. The turn scope closes cleanly and records `Failed` on `core.session.turn.ended`.
+
+## Pinning every model-facing word in CI
+
+Once you treat model-facing prose as part of your runtime API — both because models key off specific imperatives and because editing a tool description invalidates prompt caches across active deployments — casual rewording in pull requests becomes a regression hazard.
+
+In Efferent, `@xandreed/core` writes zero model-facing text, and every package that does (`sdk`, `evals`, `foundry`, `review`) maintains a mandatory `## Model-facing text` inventory table in its `AGENTS.md`:
+
+```markdown title="packages/sdk/AGENTS.md"
+| Pinned text | Source | Pinned by |
+|---|---|---|
+| The kernel's failed result for a call whose arguments do not read as a JSON object (`IncompleteArguments`, `ArgumentsNotAnObject`) | `src/contracts/turn/tool-call.entity.functions.ts` | exact tests `src/contracts/turn/tool-call.entity.functions.test.ts#a call whose arguments came as text cut before they are whole JSON`; `src/contracts/turn/tool-call.entity.functions.test.ts#a call whose arguments came as whole JSON that is no object` |
+| The kernel's refusal (`APPROVAL_REFUSED`) | `src/contracts/approval/approval.entity.ts` | exact tests `src/approvals.test.ts#refused, the tool does not act` |
+```
+
+Then `scripts/model-text-pins.test.ts` parses every cited test file with the TypeScript compiler API:
+
+```ts title="scripts/model-text-pins.test.ts"
+const exactMatchers = new Set(["toBe", "toEqual", "toStrictEqual", "toMatchSnapshot", "toMatchInlineSnapshot"]) // [!code highlight]
+
+const citationProblem = (
+  blocks: ReadonlyArray<{ readonly title: string; readonly exact: boolean }>,
+  title: string,
+): string | undefined => {
+  const named = blocks.filter((block) => block.title.includes(title))
+  return named.length === 0 ? "no test is titled with it"
+    : named.length > 1 ? `${named.length} tests are titled with it` // [!code highlight]
+    : named[0]!.exact ? undefined : "its test holds no exact expect assertion" // [!code highlight]
 }
 ```
 
-“Not found” and “ambiguous” could both have been `EINVAL`. Instead, each message gives the one recovery that changes its condition. The first says re-read because the model's cached copy is stale. The second says widen the match because repeating the same text is guaranteed to fail again.
+`expect(msg).toContain("incomplete")` does not pass the gate. Each cited title must resolve to *exactly one* `test`, `it`, or `describe` block in that file, and its AST (or a file-local helper it calls) must execute an exact matcher (`toBe`, `toEqual`, `toStrictEqual`). Delete the test, rename it away from `AGENTS.md`, share an ambiguous title across two tests, or weaken `toBe` to `toContain`, and CI turns red — verified by negative control tests inside `model-text-pins.test.ts` itself.
 
-The same pattern appears at policy boundaries. A path outside the workspace returns `OutsideWorkspace` with the resolved root. A request for an unknown skill returns the available names. A clipped read sets `truncated: true` and the tool description teaches `offset`/`limit`. The model should not have to infer the affordance from an operating-system symptom.
+## What it costs
 
-There is one caveat: helpful recovery can become compatibility creep. `edit_file` accepts both the documented `edits: [...]` form and a flat `oldText`/`newText` pair because models repeatedly imported the latter shape from other harnesses. That is pragmatic, but it deletes a signal. Once the wrong form is accepted, transcripts stop showing how often the schema was misunderstood.
+Treating error strings and host notes with the rigor of wire protocols carries three real costs:
 
-## A gate finding is a prompt for another attempt
-
-Tool failures operate inside one turn. Foundry's gate findings operate between attempts, after the coder has yielded control and the workspace has been snapshotted.
-
-The domain value is deliberately richer:
-
-```ts title="packages/foundry/src/domain/Finding.ts"
-export class Finding extends Schema.Class<Finding>("Finding")({
-  rule: RuleId,
-  severity: Severity,
-  message: Schema.NonEmptyString,
-  location: Schema.optionalWith(SourceLocation, { as: "Option" }),
-  fixHint: Schema.optionalWith(Schema.NonEmptyString, { as: "Option" }), // [!code highlight]
-}) {}
-```
-
-`message` describes this observation; `fixHint` carries the rule author's reusable way out. Keeping them separate matters when the same rule finds twelve sites: the location and instance change, the recovery principle does not.
-
-The pipeline renders all rejected gates into one retry brief and feeds it to the **same persisted coder conversation**. The model keeps its working context, but the newest user message is now deterministic evidence:
-
-```ts title="packages/smith/src/implementor/prompt.ts"
-export const renderRetryBrief = (feedback: string, qualityBar: Option.Option<string>) =>
-  [
-    `The quality gates REJECTED your previous attempt. Fix ALL findings.\n\n${feedback}`,
-    ...Option.toArray(qualityBar),
-    "The gates re-run over the WHOLE workspace — fix root causes, not symptoms.",
-  ].join("\n\n")
-```
-
-The quality-bar reminder is not decoration. Without it, a model can fix the named failure by introducing a different prohibited construct. The brief carries both the local delta (“these findings failed”) and the standing contract (“these rules still apply”).
-
-## Classify what the model can move
-
-One Zig run exposed the cost of a bad fix hint. Every acceptance command exited 127 because the gate environment could not see the toolchain. The generic finding said “make this command pass,” so the coder edited code against an environment failure for three attempts.
-
-Command gates now classify 126/127 plus a not-found signature under an `env/` rule and say that editing code cannot fix it; provision the tool in `<workspace>/.local/bin`, which both coder and gates share. Same non-zero exit, completely different next move.
-
-That is the core review question for every model-facing error: **can the recipient change this condition?**
-
-- If yes, return it where the model is still able to act, with the action named.
-- If no, stop converting infrastructure failure into conversational advice.
-- If the work is partial, mark the artifact partial where its consumer reads it; a warning in a side log does not count.
-
-## The error channel is high-value prompt space
-
-System prompts speak in advance and compete with thousands of tokens. A failure message arrives at the exact moment its instruction becomes relevant, attached to the exact operation that needs correction. It is some of the best prompt real estate in an agent system.
-
-That makes wording part of implementation, not polish. A useful model-facing failure has a cause in the agent's vocabulary, evidence specific enough to rule out guessing, and one recovery verb. The typed shape keeps the protocol alive; the sentence keeps the work alive. `Error: EINVAL` satisfies neither.
+- **Every wording tweak is a deliberate ceremony.** Fixing an awkward phrasing in `writeFile`'s description or `IncompleteArguments` breaks its exact-match pin test, updates any learn-track lesson that quotes it, and requires an explicit `CHANGELOG.md` note. That friction is the point: you cannot accidentally bust prompt caches in a drive-by refactor.
+- **Inventory verification is structural, not a proof of branch coverage.** `model-text-pins.test.ts` proves that every documented row points to a real, uniquely titled test containing an exact assertion. If one test asserts three template branches and someone deletes the second assertion, the AST check still sees an exact matcher — which is why our review checklist mandates one dedicated test per row.
+- **Operators debug from spans, not from chat bubbles.** Because `callTool` strips stack traces, absolute host paths, and raw driver codes before handing a failure to the model, you won't find a Node stack trace inside `conversation.tool.result`. Host forensics live on the `tool.call` OTLP span (`efferent.outcome`) and structured Effect logs, leaving the transcript clean for the reader that actually acts on it.

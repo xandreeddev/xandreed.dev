@@ -3,6 +3,9 @@ title: 'Movement is observed, never claimed'
 description: 'The harness said "0 files touched" while the coder rewrote main.zig, and the judge swore the deliverable did not exist — a post-mortem of claim channels that lie structurally, and the oracles that replaced them.'
 pubDate: 2026-06-06
 tags: [agents, effect]
+series:
+  name: 'Evaluating agents'
+  order: 1
 ---
 
 The artifact this time is a run report from [efferent](https://github.com/xandreeddev/efferent)'s software factory: implement, snapshot the workspace, run the gate pipeline, feed the findings back, try again. The spec was a port of a small project to Zig. The report says attempt one touched 0 files. Attempt two: 0 files. Attempt three: 0 files.
@@ -94,9 +97,9 @@ The evidence assembly got three corrections and one sentence of epistemics:
 - **Hidden directories pruned; hidden files kept** — the same infrastructure/deliverable line the fingerprint draws.
 - **The allowlist widened** — `zig`, `zon`, `c`, `h`, `cpp`, `sh`, `sql`, and friends are readable evidence now.
 
-And the sentence, appended when the list clips:
+And the sentence, appended in that pre-kernel forge judge when the list clipped:
 
-```ts title="packages/smith/src/gates/judge.ts"
+```ts title="forge judge evidence assembly"
 const marker = unlisted > 0
   ? ` — ${unlisted} more exist but are NOT shown; absence from this list proves nothing`
   : ""
@@ -106,7 +109,35 @@ That marker is my favorite line in either commit. The list can't be unbounded, s
 
 Changing what a judge sees is changing the judge, so the prompt version got bumped and the calibration battery re-run against its live baseline: strict agreement 1.000, false-block 0.00, false-pass 0.00. Evidence fixes regress silently otherwise.
 
-## What the fingerprint still can't see
+## The same rule inside the kernel: Curator quote verification
+
+Months after that Zig forge run, when we retired the old agent apps and built Efferent's `v0.26.0` kernel, the exact same failure mode reappeared one layer higher: **post-turn memory extraction**.
+
+In `@xandreed/sdk`, a background `Curator` reads a finished turn and proposes structured entities and atomic memory sentences (`"Ana works at Acme Labs"`) to store across conversations. Left to itself, an LLM curator is a claim channel: it subtly over-generalizes, confuses its *own* assistant speculation with something the user actually confirmed, or invents tidy facts from tool-call arguments the model itself guessed.
+
+Applying "movement is observed, never claimed" turned memory extraction from a prompt-engineering prayer into a deterministic gate (`staged` in `knowledge-curation.entity.functions.ts`). Every proposed memory and restatement must carry a `quote`, and pure code checks that quote against `evidenceOf(source)` — strictly what the user said, a tool returned, or the host wrote, **never** the assistant's own words or the model's tool-call parameters:
+
+```ts title="packages/sdk/src/contracts/knowledge/knowledge-curation.entity.functions.ts"
+const evidence = evidenceOf(source).map((part) => ({ by: part.by, text: folded(part.text) }))
+
+/** Who said a quote: the speaker of a part that holds it; none when no non-assistant part holds it. */
+const saidBy = (quote: string, named: string): Option.Option<MemoryData["by"]> => {
+  const wanted = folded(quote)
+  const holding = wanted.length === 0 ? [] : evidence.filter((part) => part.text.includes(wanted)).map((part) => part.by)
+  return Option.fromNullishOr(holding.find((by) => by === named) ?? holding[0])
+}
+
+// Inside `staged`, checking each proposed memory before it can ever enter the knowledge journal:
+const by = saidBy(proposed.quote, proposed.by)
+if (Option.isNone(by)) {
+  drop(what, DROPPED_BECAUSE.quoteNotSaid) // [!code highlight]
+  continue
+}
+```
+
+If the curator cannot point to a verbatim (case- and accent-folded) span in the actual evidence, the memory is dropped before storage and recorded in `plugin.knowledge.curated`'s `dropped` receipt with `DROPPED_BECAUSE.quoteNotSaid`. The exact same rule also governs `@xandreed/review`'s verification turns (`quoteWithin`), where a confirmed PR finding without a verified line quote in the head commit's file is downgraded to `unsure` and suppressed.
+
+## What it costs: what the oracles still can't see
 
 Honesty section, because an oracle has bounds too.
 
