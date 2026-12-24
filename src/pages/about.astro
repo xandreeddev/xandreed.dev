@@ -14,8 +14,9 @@ import Base from '../layouts/Base.astro';
         an open-source composable agent framework and modal-editor-style kernel on Effect 4. A small
         runtime-pure core (<code>@xandreed/core</code> and <code>@xandreed/sdk</code>) runs unchanged across
         Browser, Node 24, and Bun: sessions, an append-only journal, events, and a spend ledger in core, with
-        every workflow capability composed as a plain Effect <code>Layer</code> and your own program as the
-        loop.
+        every workflow capability composed as a plain Effect <code>Layer</code>, and a pure free-algebra{' '}
+        <code>AgentSpec</code> layer that folds unchanged across native journals, crash-replay checkpoints,
+        foreign SDK drivers, and zero-IO simulation.
       </p>
       <p>
         Around the kernel sit <a href="https://xandreeddev.github.io/efferent/docs/concepts/evals/"><code>@xandreed/evals</code></a>{' '}
@@ -24,7 +25,7 @@ import Base from '../layouts/Base.astro';
         (a sandboxed multi-turn pull request reviewer),{' '}
         <a href="https://xandreeddev.github.io/efferent/docs/concepts/foundry/"><code>@xandreed/foundry</code></a>{' '}
         (zero-baseline compiler and architecture gates), and{' '}
-        <a href="https://xandreeddev.github.io/efferent/learn/"><code>/learn</code></a>, a 20-lesson
+        <a href="https://xandreeddev.github.io/efferent/learn/"><code>/learn</code></a>, a 21-lesson
         interactive workbench running the unmodified kernel in the browser.
       </p>
       <p>

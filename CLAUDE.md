@@ -101,8 +101,8 @@ has **≥2 visible parts**, and `/series/<slug>/` lists the arc. Membership show
 **full arc** (live + draft) everywhere — draft parts are marked and link to their
 `/drafts/` preview; live parts link to `/posts/`. `order` is reading order (not date);
 duplicate orders within one series fail the build (`assertSeriesIntegrity`). Current
-series: *Effect, from zero* · *Effect in practice* · *How an agent remembers* ·
-*Building a coding agent*.
+series: *Effect, from zero* · *Effect in practice* · *Architecture of an agent kernel* ·
+*How an agent remembers* · *Building a coding agent* · *Free-algebra agents, from scratch*.
 
 ## Vector world
 

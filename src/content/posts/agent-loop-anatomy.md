@@ -151,3 +151,5 @@ Deleting the engine is not free; it shifts three responsibilities onto the host 
 - **No untyped dynamic tool bags.** `OwnTools<Tools>` refuses `Tool.Any` toolkits at compile time. Progressive disclosure does not mutate a bag of `any` tools — it narrows which subset of a statically typed toolkit is offered on step $n$, [folded purely from the journal](/posts/skills-lazy-context/).
 
 An agent loop was never an engine. It was a `for` loop over a journal, a context builder, a model stream, and a toolkit — waiting to be let out of the framework.
+
+*Update (`0.29.0`):* Once `modelAnswer` and `callTool` stabilized as the kernel's low-level turn primitives, ADR 0053 layered a pure `function*` Free-Algebra specification (`agent(...)`, `defineTool`, `interpretAgent`, and swappable `StepBackend` layers) *on top* of them (`nativeStepBackend` calls `modelAnswer` and `callTool` directly) so one untouched agent definition can also run across crash-replay checkpoints, foreign Promise SDKs, and zero-IO simulation. Read the full 4-part walkthrough in [Free-algebra agents, from scratch](/series/free-algebra-agents-from-scratch/).

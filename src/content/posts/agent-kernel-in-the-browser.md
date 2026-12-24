@@ -1,6 +1,6 @@
 ---
 title: 'Running a real agent framework and vector search 100% in the browser'
-description: 'How Efferent''s 20-lesson /learn workbench runs unmodified @xandreed/core and @xandreed/sdk in a static Astro page — over localStorage, Web Locks, WebGPU, and WASM vector search.'
+description: 'How Efferent''s 21-lesson /learn workbench runs unmodified @xandreed/core and @xandreed/sdk in a static Astro page — over localStorage, Web Locks, WebGPU, WASM vector search, and swappable StepBackends.'
 pubDate: 2026-12-07
 tags: [agents, effect, browser]
 series:
@@ -10,7 +10,7 @@ series:
 
 Open most "interactive agent framework" playgrounds in DevTools and look at the Network tab. Almost immediately you find one of two compromises: either the browser is just a thin text editor `POST`-ing your code to a cloud container, or the page is running a bespoke 300-line mock framework because the real SDK imports `node:fs`, `node:sqlite`, and `process.env` at module load.
 
-When I built [efferent's `/learn` workbench](https://xandreeddev.github.io/efferent/learn/) — twenty progressive lessons running from a 15-line turn loop up through conversation branching, confined workspaces, background tasks, `@xandreed/evals` statistical suites, post-turn entity curation, and hybrid BM25 + vector search — I wanted one invariant: **the page is a static Astro build on GitHub Pages, and the browser runs the exact, unmodified `@xandreed/core` and `@xandreed/sdk` packages shipped on npm.** No backend server, no mock kernel, no React.
+When I built [efferent's `/learn` workbench](https://xandreeddev.github.io/efferent/learn/) — twenty-one progressive lessons running from a first `AgentSpec` turn up through conversation branching, confined workspaces, background tasks, `@xandreed/evals` statistical suites, post-turn entity curation, hybrid BM25 + vector search, and live `StepBackend` swaps — I wanted one invariant: **the page is a static Astro build on GitHub Pages, and the browser runs the exact, unmodified `@xandreed/core` and `@xandreed/sdk` packages shipped on npm.** No backend server, no mock kernel, no React.
 
 Getting a full agent framework and 384-dimensional vector recall running comfortably inside a browser tab turned out to be the sharpest possible test of our kernel architecture.
 
@@ -138,9 +138,15 @@ Neither the **Context** waterfall tab nor the **Entity Graph** SVG tab reaches i
 - `trace-model.ts` folds `turnsOf(journal)` alongside `CurrentTurn`-tagged prompt traces to diff consecutive prompts line-by-line, highlight warm cached prefixes, and flag clipped tool outputs (`sent as a pointer: N tok kept in the journal`) by comparing stored bytes against sent bytes.
 - `graph-model.ts` folds `knowledgeOf(knowledgeJournal)` and listens to `plugin.knowledge.recalled` on `Core.events` — lighting up seed entities, 1-hop bridge edges, BM25 vs. vector cosine ranks, `before that:` temporal replacements, and any quote the curator check dropped.
 
+## 6. Lesson 21: live `StepBackend` swaps and conformance kits in the tab
+
+In `0.29.0` ([Free-algebra agents, from scratch](/series/free-algebra-agents-from-scratch/)), every lesson in `/learn` moved its agent definition onto Tier 1 (`agent(...)` and `defineTool`), and [Lesson 21 (*Portable agents*)](https://xandreeddev.github.io/efferent/learn/portable-agents/) splits the code pane into `definition.ts`, `agent.ts`, and `engine.ts`.
+
+Pressing **Run kit** executes all seven `stepBackendConformance` checks directly against the learner's edited `engine.ts` inside the browser tab. One-click experiments swap `nativeStepBackend` for `promiseForeignStepBackend` or wrap it in `durableReplayStepBackend({ runId })` without touching `definition.ts`, `skills.ts`, or `tools.ts` — and deliberately breaking concurrent result ordering trips `parallel-pair-order` on the spot.
+
 ## What it costs
 
-- **`localStorage` is ~5 MB and synchronous.** `webStorageJournal` is rock-solid for twenty lessons, branching sessions, and multi-hundred-turn transcripts, and wrong for gigabyte media or huge codebase snapshots — production browser apps outgrowing 5 MB should back `JournalStorage` and `MediaStore` with IndexedDB or OPFS (and verify it with `journalStorageConformance`).
+- **`localStorage` is ~5 MB and synchronous.** `webStorageJournal` is rock-solid for twenty-one lessons, branching sessions, and multi-hundred-turn transcripts, and wrong for gigabyte media or huge codebase snapshots — production browser apps outgrowing 5 MB should back `JournalStorage` and `MediaStore` with IndexedDB or OPFS (and verify it with `journalStorageConformance`).
 - **Small browser LLMs choke on long structured extraction prompts.** Lesson 18's curation prompt runs ~1,100 to 2,100 tokens of strict multi-list JSON extraction — comfortable for remote models, brittle for tiny local WebGPU weights. When a local browser model is selected, the workbench routes background curation to deterministic rule extraction and discloses `BY_RULE` right in the status bar rather than pretending a 1B model curated 374 entities reliably.
 - **First-run WASM weights cost a 34 MB download.** Quantized `e5-small-v2` downloads ~34 MB once (cached thereafter in the browser's Cache API or IndexedDB), which is why Lesson 20 loads it strictly on button press with live byte progress and graceful BM25 fallback before it finishes.
-- **Dual JS/TS source verification takes test discipline.** Letting learners edit plain JavaScript in the browser with zero bundler compile step in the loop means runtime mistakes must fail with clear file-attributed messages (`wrong-values.test.ts` pins every editable file across all 20 lessons) while `tsconfig.learn.json` holds every starter and experiment to full Effect 4 type safety.
+- **Dual JS/TS source verification takes test discipline.** Letting learners edit plain JavaScript in the browser with zero bundler compile step in the loop means runtime mistakes must fail with clear file-attributed messages (`wrong-values.test.ts` pins every editable file across all 21 lessons) while `tsconfig.learn.json` holds every starter and experiment to full Effect 4 type safety.
