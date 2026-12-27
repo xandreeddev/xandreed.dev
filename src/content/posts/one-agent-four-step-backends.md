@@ -30,7 +30,7 @@ All Tier 3 has to implement is one small `Context.Service` port: **`StepBackend`
 
 ## One `AgentSpec`, four `StepBackend` layers
 
-Take a single domain agent — say, `releaseReviewer`, equipped with `defineTool` tools, progressive `skills`, `promptParts`, `ctx.emitView` cards, and `.aroundTool` safety guards — and look at the four stock `StepBackend` adapters shipped in `@xandreed/sdk` `0.29.0`:
+Take a single domain agent — say, `releaseReviewer`, equipped with `defineTool` tools, progressive `skills`, `promptParts`, `ctx.emitView` cards, and `.aroundTool` safety guards — and look at the four stock `StepBackend` adapters shipped in `@xandreed/sdk` `0.31.0`:
 
 ### 1. `nativeStepBackend` (and `plannedStepBackend`) — production kernel stack
 
@@ -164,7 +164,13 @@ Just like `journalStorageConformance`, `stepBackendConformance` is tested in CI 
 
 You don't even have to install Node or Bun to watch that happen: open **[Lesson 21: Portable agents](https://xandreeddev.github.io/efferent/learn/portable-agents/)** in your browser, press **Run kit**, swap `engine.ts` from `nativeStepBackend` to `promiseForeignStepBackend` or `durableReplayStepBackend` with one click, and break `parallel-pair-order` live in the tab.
 
+## Next: from one portable agent to an organization SDK
+
+Running one `AgentSpec` across four backends solves portability for a single agent. What happens when **several teams** need to share stateful guardrails without colliding on turn `State`, stage multi-phase verify-and-harvest statecharts without busting KV prompt caches, enforce non-bypassable SOC2 ceilings outside `.replaceDefaults()`, and hot-bind visual Studio blueprints from Postgres with zero `unknown` in Effect's `R` channel?
+
+In **[Part 5: Capabilities, staged flows, and minting your own agent SDK](/posts/capabilities-staged-flows-and-agent-sdks/)**, we scale this exact 10-opcode step algebra across an entire organization with `defineCapability`, `flow()` + `P.*`, and `createAgentSdk`.
+
 ## What it costs
 
 - **Foreign drivers only control what `StepBackend` delegates.** When you run an `AgentSpec` over `promiseForeignStepBackend`, Tier 2 owns prompt-part tail notes, `.aroundTool` guards, and tool execution callbacks, while your foreign `async (req) => ...` function owns model transport and step telemetry. If you tried to hide secret agent loops *inside* the foreign driver behind `generateStep`, `durableReplayStepBackend` and `inspectAgent` wouldn't see those hidden inner steps — keep one `generateStep` equal to one model turn.
-- **Two abstraction levels exist in `@xandreed/sdk`, on purpose.** Beginners sometimes ask whether they should learn `modelAnswer` + `callTool` or `agent(...)` + `interpretAgent`. The answer is that `nativeStepBackend` is ~200 lines written directly over `modelAnswer` and `callTool`! [Lessons 1–20](https://xandreeddev.github.io/efferent/learn/) now author every agent with `agent(...)` and `defineTool` so your specifications stay portable from day one, while [The guide](https://xandreeddev.github.io/efferent/docs/guide/) documents both the declarative `AgentSpec` tier and the raw kernel primitives underneath it.
+- **Two abstraction levels exist in `@xandreed/sdk`, on purpose.** Beginners sometimes ask whether they should learn `modelAnswer` + `callTool` or `agent(...)` + `interpretAgent`. The answer is that `nativeStepBackend` is ~200 lines written directly over `modelAnswer` and `callTool`! [All 22 browser lessons](https://xandreeddev.github.io/efferent/learn/) (up through [Lesson 22: Capabilities, staged flows, and your own SDK](https://xandreeddev.github.io/efferent/learn/enterprise-sdk/)) author agents with `agent(...)` and `defineTool` so specifications stay portable from day one, while [The guide](https://xandreeddev.github.io/efferent/docs/guide/) documents both the declarative `AgentSpec` tier and the raw kernel primitives underneath it.

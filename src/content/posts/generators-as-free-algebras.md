@@ -165,7 +165,7 @@ Suppose a worker crashed right after committing Step 2's `ExecuteTools` receipt 
 
 ## Scaling the toy to Efferent's 10-opcode `StepOpTag` signature
 
-In `@xandreed/sdk` `0.29.0`, the production step algebra (`contracts/engine/step-algebra.entity.ts`) has **ten opcodes** — the smallest complete set we found across interactive browser lessons, multi-tenant Postgres chat servers, canvas editors, and `efferent-review`:
+In `@xandreed/sdk` `0.31.0`, the production step algebra (`contracts/engine/step-algebra.entity.ts`) has **ten opcodes** — the smallest complete set we found across interactive browser lessons, multi-tenant Postgres chat servers, canvas editors, and `efferent-review`:
 
 | Opcode | What it asks for | Why it is primitive |
 | --- | --- | --- |
@@ -188,10 +188,10 @@ Yet 90% of agents use a standard control-flow topology! So Efferent uses a **sta
 
 1. **`reactLoop({ maxSteps, drainSteers?, stepCapNote? })`** — the classic ReAct tool loop, with optional mid-turn steering and a `toolChoice: "none"` courtesy summary when `maxSteps` is hit.
 2. **`parallelReadsSequentialWrites({ readTools, readConcurrency, maxSteps, writeView? })`** — partitions each model turn's tool calls into concurrent read-only calls (`concurrency: 4`) followed by sequential mutating calls (`concurrency: 1`).
-3. **`stateGraphLoop({ initialState, maxTransitions, states })`** — a 100% declarative finite Mealy state machine (`InferStepNode`, `ExecuteToolsNode`, `DrainSteersNode`, `TerminalNode` with pure data guards `NoToolCalls`, `HasToolCalls`, `StepAtLeast`, `ToolSucceeded`, `SteersDrained`) whose entire node-and-edge graph `inspectAgent(spec)` exports statically.
+3. **`stateGraphLoop({ initialState, maxTransitions, states })` and staged `flow(id)` statecharts** — 100% declarative finite state machines (`InferStepNode`, `ExecuteToolsNode`, `DrainSteersNode`, `TerminalNode`, and [Part 5's exhaustive `flow()` stages with dual-carrier `P.*` pattern guards](/posts/capabilities-staged-flows-and-agent-sdks/)) whose entire node-and-edge graph `inspectAgent(spec)` and `inspectFlow(flowSpec)` export statically.
 4. **`customLoop({ maxSteps, maxSubturns? }, function* (step) { ... })`** — full imperative generator freedom over all ten `step.*` opcodes whenever a domain workflow needs dependent branching.
 
-Crucially, `lowerTopology` compiles `reactLoop`, `parallelReadsSequentialWrites`, and `stateGraphLoop` down into **the exact same `StepPacket` generator stream** as `customLoop`! That means `inspectAgent(spec)` gets 100% static graph visibility on closed topologies, while Tier 2 (`interpretAgent`) only has to implement **one** interpreter for all four.
+Crucially, `lowerTopology` compiles `reactLoop`, `parallelReadsSequentialWrites`, `stateGraphLoop`, and `flow()` down into **the exact same `StepPacket` generator stream** as `customLoop`! That means `inspectAgent(spec)` gets 100% static graph visibility on closed topologies, while Tier 2 (`interpretAgent`) only has to implement **one** interpreter for all of them.
 
 You can see both sides side-by-side in [Lesson 2 (`Tools`)](https://xandreeddev.github.io/efferent/learn/tools/) and `lessons/base` of the browser workbench: Lesson 2 writes out `customLoop` over `assemblePrompt`, `infer`, `executeTools`, `drainSteers`, and `finish` explicitly, and Lesson 3 onward swaps it for `reactLoop({ maxSteps: MAX_STEPS })` — verified by `base/program.test.ts` to produce byte-identical prompts and journal records.
 

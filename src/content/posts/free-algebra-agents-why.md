@@ -108,7 +108,7 @@ When your agent is an `async function`, the answer to all four questions is **"r
 
 ## Crack 4: Your domain harness is welded to one execution engine
 
-This is the crack that triggered [ADR 0053](https://xandreeddev.github.io/efferent/docs/decisions/) in [Efferent](https://github.com/xandreeddev/efferent) `0.29.0`.
+This is the crack that triggered [ADR 0053](https://xandreeddev.github.io/efferent/docs/decisions/) (and its enterprise SDK extension in [ADR 0054](https://xandreeddev.github.io/efferent/docs/decisions/)) in [Efferent](https://github.com/xandreeddev/efferent) `0.31.0`.
 
 Suppose you spend three months building a rich domain harness: fifteen schema-validated tools, progressive `skills` that stay out of context until needed, `ui`-tagged table and diff views, human `Approval` policies folded from the conversation journal, and per-turn state guards.
 
@@ -141,7 +141,7 @@ Here is why functional programmers call that instruction set an **algebra** and 
 
 ## Efferent's 3-tier split in twenty lines
 
-In Efferent `0.29.0`, that separation is the entire high-level SDK (`@xandreed/sdk`), split cleanly into three tiers:
+In Efferent `0.31.0`, that separation is the entire high-level SDK (`@xandreed/sdk`), split cleanly into three tiers:
 
 ```ts title="three-tier-overview.ts"
 import { Effect, Schema } from "effect"
@@ -168,12 +168,12 @@ const giveHint = defineTool("giveHint", {
 
 const mathTutor = agent("math-tutor")
   .init({
-    tools: [giveHint],
-    prompts: { system: "Guide the student step by step." },
     setup: function* () {
       return { allowedTier: 1 as 1 | 2 | 3 }
     },
   })
+  .system("Guide the student step by step.")
+  .tools([giveHint])
   .aroundTool("giveHint", function* (call, next, ctx) {
     const { allowedTier } = yield* ctx.state.get
     if (call.params.tier > allowedTier) {
@@ -185,7 +185,7 @@ const mathTutor = agent("math-tutor")
     }
     return out
   }, { label: "tier-progression" })
-  .loop(reactLoop({ maxSteps: 6 }))
+  .use(reactLoop({ maxSteps: 6 }))
 
 // Static zero-IO inspection BEFORE any backend or model exists:
 const audit = inspectAgent(mathTutor)
@@ -225,4 +225,4 @@ In [Part 2](/posts/generators-as-free-algebras/), we will build that exact Free-
 ## What it costs
 
 - **Indirection has to earn its keep.** If you are writing a one-off script that will only ever run on one database and one model loop, Efferent's low-level `modelAnswer` and `callTool` primitives ([Why we deleted our agent engine](/posts/agent-loop-anatomy/)) let you write a raw twenty-line `Effect.gen` loop directly. `nativeStepBackend` is built on those exact two functions — nothing in `@xandreed/core` privileges `AgentSpec` over a hand-written loop.
-- **Generators run step-by-step.** A `customLoop(function* (step) { ... })` can inspect runtime model replies in arbitrary TypeScript `if` branches, which means static inspection (`inspectAgent`) knows the declared `maxSteps` and `maxSubturns` envelope for a `customLoop`, whereas closed topologies (`reactLoop`, `stateGraphLoop`) expose every transition edge ahead of time. Part 2 shows how Efferent combines both in one staged representation.
+- **Generators run step-by-step.** A `customLoop(function* (step) { ... })` can inspect runtime model replies in arbitrary TypeScript `if` branches, which means static inspection (`inspectAgent`) knows the declared `maxSteps` and `maxSubturns` envelope for a `customLoop`, whereas closed topologies (`reactLoop`, `stateGraphLoop`, and [Part 5's staged `flow()` statecharts](/posts/capabilities-staged-flows-and-agent-sdks/)) expose every transition edge ahead of time. Part 2 shows how Efferent combines both in one staged representation.

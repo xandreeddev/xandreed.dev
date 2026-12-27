@@ -17,7 +17,7 @@ That solved the **turn loop**. Now look at everything *around* the loop in a rea
 - **Observers** that stream deltas and telemetry to browsers or OTLP collectors without risking the turn if a socket drops.
 - **Domain prompt playbooks** that appear only when relevant without invalidating your model provider's KV prompt cache.
 
-In `@xandreed/sdk` `0.29.0`, every single one of those pieces uses the exact same zero-`throw`, zero-cast Freer generator pattern. Let's look under the hood of each one.
+In `@xandreed/sdk` `0.31.0`, every single one of those pieces uses the exact same zero-`throw`, zero-cast Freer generator pattern. Let's look under the hood of each one.
 
 ## 1. `defineTool`: failures, approvals, and UI views are values
 
@@ -80,7 +80,7 @@ Notice something subtle about `saveSummary`: we never wrote a manual `dependenci
 DefinedFreerTool<"saveSummary", ..., Files | Approval>
 ```
 
-If you put `saveSummary` in an `agent("writer").init({ tools: [saveSummary] })` and forget to provide `Files` or `Approval` when running `interpretAgent`, **TypeScript refuses to compile and names the missing service.**
+If you put `saveSummary` in `agent("writer").tools([saveSummary])` and forget to provide `Files` or `Approval` when running `interpretAgent`, **TypeScript refuses to compile and names the missing service.**
 
 Getting TypeScript to collect Effect service requirements across heterogeneous `yield*` calls in a `function*` generator takes one neat variance trick (`contracts/engine/freer.entity.ts`). When a generator has multiple `yield*` expressions, TypeScript forms the **union** of every yielded packet type (`Packet1 | Packet2`). If `Req` sat in a contravariant input position (like `(ctx: Context<Req>) => void`), `Packet1 | Packet2` would intersect `Req` instead of unioning it!
 
@@ -153,7 +153,7 @@ const tutor = agent("algebra-tutor")
     }
     return outcome
   }, { label: "tier-gate" })
-  .loop(reactLoop({ maxSteps: 6 }))
+  .use(reactLoop({ maxSteps: 6 }))
 ```
 
 Three engineering guarantees fall out of this design:
@@ -209,13 +209,9 @@ const counterexamplePlaybook = definePromptPart({
 })
 
 const geometryTutor = agent("geometry-tutor")
-  .init({
-    prompts: {
-      system: "You are a patient math tutor.", // 100% byte-stable across every turn! // [!code highlight]
-      parts: promptParts([proofsPlaybook, counterexamplePlaybook]),
-    },
-  })
-  .loop(reactLoop({ maxSteps: 5 }))
+  .system("You are a patient math tutor.") // 100% byte-stable across every turn! // [!code highlight]
+  .promptParts(promptParts([proofsPlaybook, counterexamplePlaybook]))
+  .use(reactLoop({ maxSteps: 5 }))
 ```
 
 Watch what `interpretAgent` sends to the model:
